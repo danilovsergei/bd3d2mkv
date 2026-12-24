@@ -82,5 +82,10 @@ int main(int argc, char **argv) {
             (unsigned long long)stats.aus,
             (unsigned long long)stats.pts_mismatches,
             stats.length_mismatch);
+    if (rc == 0 && stats.aus == 0u) {
+        fprintf(stderr, "m2ts_mvc_pipe: no access units found on video PIDs 0x%04x / 0x%04x\n",
+                M2TS_PID_BASE_VIDEO, M2TS_PID_DEP_VIDEO);
+        return 1;
+    }
     return rc;
 }

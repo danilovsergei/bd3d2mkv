@@ -2,7 +2,6 @@
 #include "m2ts_mvc_core.h"
 
 #include <errno.h>
-#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 

@@ -316,6 +316,50 @@ static void test_reader_skips_bad_af_and_swaps_buffers_across_pes(void) {
     assert(unlink(path) == 0);
 }
 
+static void test_reader_grows_buffer_past_init_size(void) {
+    char path[64];
+    make_temp_path(path, "big");
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+
+    /* Write a single ~1.1 MiB PES payload to exercise realloc growth past 1 MiB. */
+    size_t target = 1150000u;
+    uint8_t header[14];
+    size_t hlen = build_pes_stream(0xE0, 12345, 1, header, 0, header);
+    size_t written = 0;
+    int first = 1;
+    uint8_t chunk[184];
+    while (written < target) {
+        size_t pos = 0;
+        if (first) {
+            memcpy(chunk, header, hlen);
+            pos = hlen;
+            first = 0;
+        }
+        size_t fill = sizeof(chunk) - pos;
+        if (written + fill > target) {
+            fill = target - written;
+        }
+        memset(chunk + pos, 0xAB, fill);
+        size_t total = pos + fill;
+        uint8_t af = (total < sizeof(chunk)) ? (uint8_t)(sizeof(chunk) - total) : 0;
+        write_m2ts_packet(fp, M2TS_PID_BASE_VIDEO, (pos > 0), 0, chunk, total, af);
+        written += fill;
+    }
+    fclose(fp);
+
+    M2tsReader r;
+    assert(m2ts_reader_open(&r, path, M2TS_PID_BASE_VIDEO) == 0);
+    M2tsPes pes;
+    assert(m2ts_reader_next_pes(&r, &pes) == 1);
+    assert(pes.has_pts == 1 && pes.pts == 12345);
+    assert(pes.len == target);
+    assert(pes.data[0] == 0xAB && pes.data[target - 1] == 0xAB);
+    assert(m2ts_reader_next_pes(&r, &pes) == 0);
+    m2ts_reader_close(&r);
+    assert(unlink(path) == 0);
+}
+
 int main(void) {
     test_parse_pts_33bit();
     test_reader_filters_pid_tei_non_video_and_flushes_eof();
@@ -323,6 +367,7 @@ int main(void) {
     test_pipe_pair_counts_mismatches_strips_eos_and_respects_max_aus();
     test_pipe_pair_flags_unequal_stream_lengths();
     test_reader_skips_bad_af_and_swaps_buffers_across_pes();
+    test_reader_grows_buffer_past_init_size();
     puts("all C checks passed");
     return 0;
 }

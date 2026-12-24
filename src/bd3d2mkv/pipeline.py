@@ -450,10 +450,14 @@ def convert_playlist(
                 terminated: set[str] = set()
                 enc_rc = encode_proc.wait()
                 if enc_rc != 0:
-                    terminated.update(("decode", "pipe"))
-                    _terminate_procs([decode_proc, pipe_proc])
+                    to_stop: list[subprocess.Popen[bytes]] = []
+                    for label, proc in (("decode", decode_proc), ("pipe", pipe_proc)):
+                        if proc.poll() is None:
+                            terminated.add(label)
+                            to_stop.append(proc)
+                    _terminate_procs(to_stop)
                 dec_rc = decode_proc.wait()
-                if dec_rc != 0 and "decode" not in terminated:
+                if dec_rc != 0 and "decode" not in terminated and pipe_proc.poll() is None:
                     terminated.add("pipe")
                     _terminate_procs([pipe_proc])
                 pipe_rc = pipe_proc.wait()

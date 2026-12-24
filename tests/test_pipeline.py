@@ -636,6 +636,51 @@ class PipelineTests(unittest.TestCase):
         )
         self.assertNotEqual(bad.returncode, 0)
 
+    def test_convert_playlist_preserves_upstream_error_when_ffmpeg_exits_on_empty_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdmv = root / "BDMV"
+            (bdmv / "STREAM").mkdir(parents=True)
+            out_file = root / "movie.mkv"
+            fake_probe = _write_exec(root / "ffprobe", "print('{\"streams\": []}')\n")
+            fake_pipe = _write_exec(
+                root / "pipe",
+                "import sys\nsys.stderr.write('real root cause')\nsys.exit(2)\n",
+            )
+            fake_dec = _write_exec(
+                root / "dec",
+                "import sys\n_ = sys.stdin.buffer.read()\nsys.exit(1)\n",
+            )
+            fake_ff = _write_exec(
+                root / "ff",
+                "import pathlib, sys\n"
+                "out = pathlib.Path(sys.argv[-1])\n"
+                "if out.suffix == '.mka':\n"
+                "    out.write_bytes(b'mka')\n"
+                "else:\n"
+                "    if not sys.stdin.buffer.read():\n"
+                "        sys.stderr.write('Invalid data found when processing input')\n"
+                "        sys.exit(1)\n",
+            )
+
+            with self.assertRaises(PipelineError) as ctx:
+                convert_playlist(
+                    bdmv_dir=bdmv,
+                    playlist=_sample_playlist(),
+                    output_path=out_file,
+                    title="Movie",
+                    mode="full-ou",
+                    encoder="libx265",
+                    cq=16,
+                    pipe_bin=fake_pipe,
+                    decoder_bin=fake_dec,
+                    ffmpeg_bin=str(fake_ff),
+                    ffprobe_bin=str(fake_probe),
+                )
+            msg = str(ctx.exception)
+            self.assertIn("real root cause", msg)
+            self.assertIn("Invalid data found", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

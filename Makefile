@@ -32,7 +32,8 @@ check: $(PIPE_BIN) $(PIPE_ASAN_BIN) $(CHECK_BIN)
 	./$(CHECK_BIN)
 	@set -e; \
 	./$(PIPE_ASAN_BIN) only_one.m2ts >/dev/null 2>&1 && exit 1 || test $$? -eq 2; \
-	./$(PIPE_ASAN_BIN) /nonexistent/base.m2ts /nonexistent/dep.m2ts >/dev/null 2>&1 && exit 1 || test $$? -eq 1
+	./$(PIPE_ASAN_BIN) /nonexistent/base.m2ts /nonexistent/dep.m2ts >/dev/null 2>&1 && exit 1 || test $$? -eq 1; \
+	./$(PIPE_ASAN_BIN) /dev/null /dev/null >/dev/null 2>&1 && exit 1 || test $$? -eq 1
 
 decoder:
 	@set -e; \
@@ -43,6 +44,9 @@ decoder:
 	rebuild=0; \
 	if [ "$$(git -C "$(EDGE264_DIR)" rev-parse HEAD)" != "$(EDGE264_COMMIT)" ]; then \
 		git -C "$(EDGE264_DIR)" fetch --depth 1 origin "$(EDGE264_COMMIT)" && \
+		git -C "$(EDGE264_DIR)" checkout --detach "$(EDGE264_COMMIT)" && \
+		rebuild=1; \
+	elif [ ! -f "$(EDGE264_DIR)/Makefile" ]; then \
 		git -C "$(EDGE264_DIR)" checkout --detach "$(EDGE264_COMMIT)" && \
 		rebuild=1; \
 	fi; \
