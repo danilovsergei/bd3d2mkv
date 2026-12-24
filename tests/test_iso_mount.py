@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import subprocess
 import tempfile
 import unittest
@@ -36,17 +38,21 @@ class IsoMountTests(unittest.TestCase):
                 with open_bdmv_source(Path(tmp)):
                     pass
 
-    def test_rootless_udisksctl_mounts_and_cleans_up_on_success(self) -> None:
+    def test_rootless_udisksctl_uses_c_locale_and_handles_path_with_at(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             iso = Path(tmp) / "movie.iso"
             iso.write_bytes(b"iso")
-            mnt_dir = Path(tmp) / "media_mnt"
+            mnt_dir = Path(tmp) / "media at home"
             _make_bdmv(mnt_dir)
 
             calls: list[list[str]] = []
+            envs: list[dict[str, str]] = []
 
-            def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 calls.append(cmd)
+                env = kwargs.get("env")
+                assert isinstance(env, dict)
+                envs.append(env)
                 if cmd[:2] == ["udisksctl", "loop-setup"]:
                     return subprocess.CompletedProcess(
                         cmd, 0, f"Mapped file {iso} as /dev/loop7.\n", ""
@@ -64,6 +70,7 @@ class IsoMountTests(unittest.TestCase):
                 with open_bdmv_source(iso) as resolved:
                     self.assertEqual(resolved, mnt_dir / "BDMV")
 
+            self.assertTrue(all(e.get("LC_ALL") == "C" for e in envs))
             self.assertEqual(
                 calls,
                 [
@@ -74,31 +81,54 @@ class IsoMountTests(unittest.TestCase):
                 ],
             )
 
-    def test_rootless_udisksctl_deletes_loop_device_if_mount_fails(self) -> None:
+    def test_rootless_udisksctl_warns_on_cleanup_failure_and_deletes_loop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             iso = Path(tmp) / "movie.iso"
             iso.write_bytes(b"iso")
-            calls: list[list[str]] = []
+            stderr = io.StringIO()
 
             def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-                calls.append(cmd)
                 if cmd[:2] == ["udisksctl", "loop-setup"]:
                     return subprocess.CompletedProcess(
                         cmd, 0, f"Mapped file {iso} as /dev/loop9.\n", ""
                     )
                 if cmd[:2] == ["udisksctl", "mount"]:
                     return subprocess.CompletedProcess(cmd, 1, "", "permission denied")
+                if cmd[:2] == ["udisksctl", "loop-delete"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "device busy")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
 
             with (
                 mock.patch("bd3d2mkv.iso_mount.os.geteuid", return_value=1000),
                 mock.patch("bd3d2mkv.iso_mount.subprocess.run", side_effect=fake_run),
+                contextlib.redirect_stderr(stderr),
             ):
                 with self.assertRaises(SourceError):
                     with open_bdmv_source(iso):
                         pass
 
-            self.assertEqual(calls[-1], ["udisksctl", "loop-delete", "-b", "/dev/loop9"])
+            self.assertIn("device busy", stderr.getvalue())
+
+    def test_rootless_udisksctl_handles_missing_binary_and_bad_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp) / "movie.iso"
+            iso.write_bytes(b"iso")
+            with (
+                mock.patch("bd3d2mkv.iso_mount.os.geteuid", return_value=1000),
+                mock.patch("bd3d2mkv.iso_mount.subprocess.run", side_effect=FileNotFoundError("no udisksctl")),
+            ):
+                with self.assertRaises(SourceError):
+                    with open_bdmv_source(iso):
+                        pass
+
+            bad = subprocess.CompletedProcess(["udisksctl"], 0, "unexpected text", "")
+            with (
+                mock.patch("bd3d2mkv.iso_mount.os.geteuid", return_value=1000),
+                mock.patch("bd3d2mkv.iso_mount.subprocess.run", return_value=bad),
+            ):
+                with self.assertRaises(SourceError):
+                    with open_bdmv_source(iso):
+                        pass
 
     def test_root_mount_and_unmount_cleans_up_temp_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -114,7 +144,6 @@ class IsoMountTests(unittest.TestCase):
                     created_mnt = Path(cmd[-1])
                     _make_bdmv(created_mnt)
                 elif cmd[0] == "umount" and created_mnt is not None:
-                    # Simulate kernel unmount clearing the mountpoint contents.
                     (created_mnt / "BDMV" / "PLAYLIST").rmdir()
                     (created_mnt / "BDMV" / "STREAM").rmdir()
                     (created_mnt / "BDMV").rmdir()

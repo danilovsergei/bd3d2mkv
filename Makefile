@@ -32,11 +32,13 @@ decoder:
 		mkdir -p third_party; \
 		git clone "$(EDGE264_REPO)" "$(EDGE264_DIR)"; \
 	fi
-	@if [ "$$(git -C "$(EDGE264_DIR)" rev-parse HEAD)" != "$(EDGE264_COMMIT)" ]; then \
+	@rebuild=0; \
+	if [ "$$(git -C "$(EDGE264_DIR)" rev-parse HEAD)" != "$(EDGE264_COMMIT)" ]; then \
 		git -C "$(EDGE264_DIR)" fetch --depth 1 origin "$(EDGE264_COMMIT)"; \
 		git -C "$(EDGE264_DIR)" checkout --detach "$(EDGE264_COMMIT)"; \
-	fi
-	@if [ ! -x "$(EDGE264_BIN)" ]; then \
+		rebuild=1; \
+	fi; \
+	if [ "$$rebuild" = "1" ] || [ ! -x "$(EDGE264_BIN)" ]; then \
 		$(MAKE) -C "$(EDGE264_DIR)"; \
 	fi
 

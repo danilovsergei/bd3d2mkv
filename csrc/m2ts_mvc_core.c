@@ -10,7 +10,10 @@
 #define TS_PKT_SIZE 188u
 #define M2TS_IO_BUF_SIZE (4u * 1024u * 1024u)
 #define M2TS_INIT_BUF_SIZE (1024u * 1024u)
+#define M2TS_MAX_PES_SIZE (64u * 1024u * 1024u)
 #define NAL_TYPE_AUD 9u
+#define NAL_TYPE_EOS 10u
+#define NAL_TYPE_EOB 11u
 
 uint64_t m2ts_parse_pts(const uint8_t p[5]) {
     return ((uint64_t)((p[0] >> 1) & 0x07u) << 30) |
@@ -21,16 +24,22 @@ uint64_t m2ts_parse_pts(const uint8_t p[5]) {
 }
 
 static int ensure_cap(uint8_t **buf, size_t *cap, size_t needed) {
+    if (needed > M2TS_MAX_PES_SIZE) {
+        return -1;
+    }
     if (needed <= *cap) {
         return 0;
     }
     size_t ncap = (*cap > 0) ? *cap : M2TS_INIT_BUF_SIZE;
     while (ncap < needed) {
-        if (ncap > SIZE_MAX / 2u) {
-            ncap = needed;
+        if (ncap > M2TS_MAX_PES_SIZE / 2u) {
+            ncap = M2TS_MAX_PES_SIZE;
             break;
         }
         ncap *= 2u;
+    }
+    if (ncap < needed) {
+        ncap = needed;
     }
     uint8_t *nb = realloc(*buf, ncap);
     if (!nb) {
@@ -55,6 +64,9 @@ static int append_bytes(uint8_t **buf, size_t *len, size_t *cap, const uint8_t *
 
 static int unpack_pes(const uint8_t *pes, size_t plen, M2tsPes *out) {
     if (plen < 9u || pes[0] != 0u || pes[1] != 0u || pes[2] != 1u) {
+        return 0;
+    }
+    if ((pes[3] & 0xF0u) != 0xE0u) {
         return 0;
     }
     uint8_t flags2 = pes[7];
@@ -134,7 +146,7 @@ int m2ts_reader_next_pes(M2tsReader *r, M2tsPes *out) {
             return 0;
         }
         const uint8_t *ts = pkt + 4;
-        if (ts[0] != 0x47u) {
+        if (ts[0] != 0x47u || (ts[1] & 0x80u) != 0u) {
             continue;
         }
         uint16_t pid = (uint16_t)(((uint16_t)(ts[1] & 0x1Fu) << 8) | ts[2]);
@@ -197,7 +209,7 @@ static size_t find_start_code(const uint8_t *b, size_t start, size_t end, size_t
     return end;
 }
 
-int mvc_write_dep_nals(const uint8_t *data, size_t len, FILE *out) {
+static int write_filtered_nals(const uint8_t *data, size_t len, FILE *out, int strip_aud) {
     size_t sc_len = 0u;
     size_t pos = find_start_code(data, 0u, len, &sc_len);
     while (pos < len) {
@@ -206,7 +218,9 @@ int mvc_write_dep_nals(const uint8_t *data, size_t len, FILE *out) {
         size_t next = find_start_code(data, nal_start, len, &next_sc_len);
         if (nal_start < next) {
             uint8_t ntype = data[nal_start] & 0x1Fu;
-            if (ntype != NAL_TYPE_AUD) {
+            int drop = (ntype == NAL_TYPE_EOS || ntype == NAL_TYPE_EOB ||
+                        (strip_aud && ntype == NAL_TYPE_AUD));
+            if (!drop) {
                 size_t chunk = next - pos;
                 if (fwrite(data + pos, 1, chunk, out) != chunk) {
                     return -1;
@@ -217,6 +231,10 @@ int mvc_write_dep_nals(const uint8_t *data, size_t len, FILE *out) {
         sc_len = next_sc_len;
     }
     return 0;
+}
+
+int mvc_write_dep_nals(const uint8_t *data, size_t len, FILE *out) {
+    return write_filtered_nals(data, len, out, 1);
 }
 
 int mvc_pipe_pair(const char *base_path,
@@ -272,7 +290,7 @@ int mvc_pipe_pair(const char *base_path,
                         (unsigned long long)d_pes.pts);
             }
         }
-        if (fwrite(b_pes.data, 1, b_pes.len, out) != b_pes.len) {
+        if (write_filtered_nals(b_pes.data, b_pes.len, out, 0) != 0) {
             fprintf(stderr, "m2ts_mvc_pipe: write error (base): %s\n", strerror(errno));
             rc = -1;
             break;

@@ -16,7 +16,7 @@ static void usage(const char *prog) {
 }
 
 static int parse_u64(const char *s, uint64_t *out) {
-    if (s[0] == '\0' || s[0] == '-') {
+    if (s[0] < '0' || s[0] > '9') {
         return -1;
     }
     char *end = NULL;

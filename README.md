@@ -19,8 +19,9 @@ Example `--info` output for a single-clip disc:
 ## Requirements
 
 - Linux with Python 3.10+, `gcc`, `make`, and `git`
-- `ffmpeg` with `libx265` and/or `hevc_nvenc` (Main 10 support)
+- `ffmpeg` and `ffprobe` with `libx265` and/or `hevc_nvenc` (Main 10 support)
 - `udisksctl` for mounting `.iso` files without root (or `mount` with UDF support when running as root)
+- `mypy` to run the full `./verify_all.sh` check suite
 
 ## Build
 
@@ -31,11 +32,11 @@ make
 make decoder
 ```
 
-`make` compiles `bin/m2ts_mvc_pipe` from `csrc/`. `make decoder` clones `jens-duttke/edge264-mvc` at commit `825f8a5aa5995ed9f7889404ea0803ebe776bd68` into `third_party/edge264-mvc` and builds `third_party/edge264-mvc/edge264mvc_test`. If you already have `edge264mvc_test` somewhere else, put it on `PATH` or pass `--decoder /path/to/edge264mvc_test`.
+`make` compiles `bin/m2ts_mvc_pipe` from `csrc/`. `make decoder` clones `jens-duttke/edge264-mvc` into `third_party/edge264-mvc`, checks out commit `825f8a5aa5995ed9f7889404ea0803ebe776bd68`, and builds `third_party/edge264-mvc/edge264mvc_test`. If you already have `edge264mvc_test` somewhere else, put it on `PATH` or pass `--decoder /path/to/edge264mvc_test`.
 
 ## Usage
 
-By default `bd3d2mkv` picks the longest 3D MVC playlist, outputs `3840x2160` Full Over-Under (`SAR 1:1`, `DAR 16:9`, Left eye on top, Right eye on bottom), probes `hevc_nvenc` before falling back to `libx265`, and writes to `<input>.3D-OU-4K.mkv` next to the source.
+By default `bd3d2mkv` picks the longest 3D MVC playlist, outputs `3840x2160` Full Over-Under (`SAR 1:1`, `DAR 16:9`, Left eye on top, Right eye on bottom), and probes `hevc_nvenc` before falling back to `libx265`. It writes to `<stem>.3D-OU-4K.mkv` next to the source (stripping `.iso` if present). Passing `/path/to/Movie/BDMV` writes `/path/to/Movie.3D-OU-4K.mkv` next to the disc folder; `--mode half-ou` writes `.3D-hOU.mkv`.
 
 ```text
 bd3d2mkv <input> [options]
@@ -45,7 +46,7 @@ bd3d2mkv <input> [options]
   --encoder {auto,hevc_nvenc,libx265}
                                     HEVC Main 10 encoder (default: auto)
   --cq INT                          Constant quality / CRF from 0 to 51 (default: 16)
-  --playlist NAME                   Select a specific MPLS playlist (e.g. 00000.mpls)
+  --playlist NAME                   Select a specific MPLS playlist (e.g. 00000.mpls or 00000)
   --decoder PATH                    Path to edge264mvc_test binary
   --info                            Print detected 3D playlists and exit
   --overwrite                       Replace an existing output file
@@ -56,9 +57,13 @@ To play the resulting file on Plex, start playback (you will see two stacked fra
 
 ## How it works
 
-The Python parser reads `BDMV/PLAYLIST/*.mpls` directly (no `libbluray` needed) to find MVC extension subpaths (`ID1=2, ID2=2`, `SubPath_type=8`), check eye order via `MVC_base_view_R_flag`, list audio and PGS subtitle tracks with ISO 639-2 language codes, and collect chapter marks across PlayItems.
+The Python parser reads `BDMV/PLAYLIST/*.mpls` directly (no `libbluray` needed) to find MVC extension subpaths (`ID1=2, ID2=2`, `SubPath_type=8`), check eye order via `MVC_base_view_R_flag`, list audio and PGS/textST subtitle tracks with ISO 639-2 language codes, and collect chapter marks across PlayItems.
 
-Audio, PGS subtitles, and chapters are stream-copied untouched into a temporary Matroska file in a scratch directory. `bin/m2ts_mvc_pipe` then reads 192-byte M2TS packets from each base (`0x1011`) and dependent MVC (`0x1012`) clip in lockstep, checks 33-bit PTS alignment, strips redundant Access Unit Delimiter NAL units (type 9) from the dependent stream, and writes a combined Annex-B stream to `edge264mvc_test - -O`. `ffmpeg` splits the `3840x1080` side-by-side YUV4MPEG2 stream, swaps eyes if `MVC_base_view_R_flag` is set so Top is always Left, scales each eye with Lanczos, stacks them vertically into `p010le` (`hevc_nvenc`) or `yuv420p10le` (`libx265`), tags `stereo_mode=top_bottom` and BT.709 color metadata, and writes to a hidden `.part` file that is atomically renamed on success.
+`ffprobe` inspects the base `.m2ts` clip so audio and subtitle mapping matches MPEG-TS PIDs directly (including TrueHD+AC3 dual streams sharing one PID) and skips out-of-mux tracks. Audio and in-mux subtitles are stream-copied untouched from the base `.m2ts` clip(s) into a temporary Matroska file, along with generated `FFMETADATA1` chapters (`Chapter N`) parsed from the MPLS.
+
+`bin/m2ts_mvc_pipe` reads 192-byte M2TS packets from each base (`0x1011`) and dependent MVC (`0x1012`) clip in lockstep, warns on 33-bit PTS mismatches (up to 10 warnings, without aborting), strips redundant Access Unit Delimiters (NAL type 9) from the dependent stream and EOS/EOB markers (types 10/11) from both streams, and pipes a combined Annex-B stream into `edge264mvc_test - -O`.
+
+`ffmpeg` splits the side-by-side YUV4MPEG2 stream using relative half-width crops (`iw/2`) and swaps eyes if `MVC_base_view_R_flag` is set so Top is always Left. It then scales each eye with Lanczos, stacks them vertically into `p010le` (`hevc_nvenc`) or `yuv420p10le` (`libx265`), tags `stereo_mode=top_bottom` and BT.709 color metadata, and writes to a hidden `.part` file that is atomically renamed on success.
 
 ## Verification
 
@@ -76,11 +81,11 @@ git config core.hooksPath .githooks
 
 ## Limitations
 
-- Local inputs only (mounted `BDMV` folder, disc root, or local `.iso`). Network/SSH streaming is intentionally not included; mount remote shares locally or run `bd3d2mkv` on a host with direct access.
-- Re-encoding to HEVC is visually lossless at `--cq 16`, not mathematically lossless. Blu-ray 3D MVC discs cannot be stream-copied into Top-and-Bottom format.
+- No network/SSH streaming; mount remote shares locally or run `bd3d2mkv` on a host with direct access.
+- Re-encoding to HEVC at `--cq 16` is lossy (not mathematically lossless). Blu-ray 3D MVC discs cannot be stream-copied into Top-and-Bottom format.
 - `full-ou` (`3840x2160`) needs a Plex client and projector that Direct Play 4K and allow Top-and-Bottom 3D at 2160p input. If yours restricts Top-and-Bottom 3D to 1080p, use `--mode half-ou`.
-- Only 23.976 fps (`24000/1001`) output timing is currently emitted during encoding. Non-23.976 fps 3D titles are not probed automatically.
-- PGS subtitles are copied verbatim without stereoscopic depth-plane offsets, and chapters use generic `Chapter N` titles because Blu-ray MPLS files do not store chapter names.
+- Multi-clip playlists use `in_time`/`out_time` for chapter calculations, while `m2ts_mvc_pipe` and `concat` read each clip in full. Stream mapping reads metadata from `play_items[0]`.
+- Subtitle tracks are copied verbatim without stereoscopic depth-plane offsets, and chapters use generic `Chapter N` titles because Blu-ray MPLS files do not store chapter names.
 - Linux only for ISO mounting (`udisksctl` / `mount -t udf`). Passing an already-mounted `BDMV` directory skips mounting.
 
 ## License

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -12,9 +14,18 @@ LayoutMode = Literal["full-ou", "half-ou"]
 EncoderChoice = Literal["auto", "hevc_nvenc", "libx265"]
 ResolvedEncoder = Literal["hevc_nvenc", "libx265"]
 
+_STDERR_TAIL_BYTES = 8192
+
 
 class PipelineError(RuntimeError):
     """Raised when probing, audio/subtitle extraction, or video encoding fails."""
+
+
+@dataclass(frozen=True)
+class ProbedStream:
+    index: int
+    codec_type: str
+    pid: int
 
 
 def _probe_encoder(encoder: ResolvedEncoder, ffmpeg_bin: str) -> bool:
@@ -60,13 +71,61 @@ def detect_encoder(requested: EncoderChoice, ffmpeg_bin: str = "ffmpeg") -> Reso
     return requested
 
 
+def probe_m2ts_streams(m2ts_path: Path, ffprobe_bin: str = "ffprobe") -> tuple[ProbedStream, ...]:
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-analyzeduration",
+        "100M",
+        "-probesize",
+        "100M",
+        "-show_entries",
+        "stream=index,codec_type,id",
+        "-of",
+        "json",
+        str(m2ts_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError:
+        return ()
+    if proc.returncode != 0:
+        return ()
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return ()
+    raw_streams = payload.get("streams")
+    if not isinstance(raw_streams, list):
+        return ()
+
+    results: list[ProbedStream] = []
+    for entry in raw_streams:
+        if not isinstance(entry, dict):
+            continue
+        idx = entry.get("index")
+        ctype = entry.get("codec_type")
+        raw_id = entry.get("id")
+        if not isinstance(idx, int) or ctype not in ("audio", "subtitle"):
+            continue
+        pid = 0
+        if isinstance(raw_id, str):
+            try:
+                pid = int(raw_id, 16)
+            except ValueError:
+                pid = 0
+        results.append(ProbedStream(index=idx, codec_type=ctype, pid=pid))
+    return tuple(results)
+
+
 def build_filtergraph(
     mode: LayoutMode,
     mvc_base_view_r: bool,
     encoder: ResolvedEncoder,
 ) -> str:
-    left_x = 1920 if mvc_base_view_r else 0
-    right_x = 0 if mvc_base_view_r else 1920
+    left_x = "iw/2" if mvc_base_view_r else "0"
+    right_x = "0" if mvc_base_view_r else "iw/2"
     if mode == "full-ou":
         eye_w, eye_h = 3840, 1080
     else:
@@ -74,8 +133,8 @@ def build_filtergraph(
     out_fmt = "p010le" if encoder == "hevc_nvenc" else "yuv420p10le"
     return (
         f"[0:v]format=yuv420p,split[l][r];"
-        f"[l]crop=1920:1080:{left_x}:0,scale={eye_w}:{eye_h}:flags=lanczos[t];"
-        f"[r]crop=1920:1080:{right_x}:0,scale={eye_w}:{eye_h}:flags=lanczos[b];"
+        f"[l]crop=iw/2:ih:{left_x}:0,scale={eye_w}:{eye_h}:flags=lanczos[t];"
+        f"[r]crop=iw/2:ih:{right_x}:0,scale={eye_w}:{eye_h}:flags=lanczos[b];"
         f"[t][b]vstack=inputs=2,setsar=1,format={out_fmt}[v]"
     )
 
@@ -91,6 +150,7 @@ def build_extract_audio_subs_cmd(
     concat_list: Path | None,
     ffmeta_path: Path,
     output_mka: Path,
+    probed_streams: tuple[ProbedStream, ...] = (),
 ) -> list[str]:
     cmd = [
         ffmpeg_bin,
@@ -114,20 +174,41 @@ def build_extract_audio_subs_cmd(
 
     cmd.extend(["-i", str(ffmeta_path)])
     first_item = playlist.play_items[0]
-    for idx in range(len(first_item.audio_streams)):
-        cmd.extend(["-map", f"0:a:{idx}"])
-    for idx in range(len(first_item.subtitle_streams)):
-        cmd.extend(["-map", f"0:s:{idx}"])
-    if not first_item.audio_streams and not first_item.subtitle_streams:
-        cmd.extend(["-map", "0:a?", "-map", "0:s?"])
+    audio_langs = {s.pid: s.language for s in first_item.audio_streams if s.pid and s.language}
+    sub_langs = {s.pid: s.language for s in first_item.subtitle_streams if s.pid and s.language}
+
+    meta_flags: list[str] = []
+    if probed_streams:
+        a_out = 0
+        s_out = 0
+        for ps in probed_streams:
+            cmd.extend(["-map", f"0:{ps.index}"])
+            if ps.codec_type == "audio":
+                lang = audio_langs.get(ps.pid, "")
+                if lang:
+                    meta_flags.extend([f"-metadata:s:a:{a_out}", f"language={lang}"])
+                a_out += 1
+            else:
+                lang = sub_langs.get(ps.pid, "")
+                if lang:
+                    meta_flags.extend([f"-metadata:s:s:{s_out}", f"language={lang}"])
+                s_out += 1
+    else:
+        in_mux_audio = [s for s in first_item.audio_streams if s.stream_type == 1]
+        in_mux_subs = [s for s in first_item.subtitle_streams if s.stream_type == 1]
+        for idx, stream in enumerate(in_mux_audio):
+            cmd.extend(["-map", f"0:a:{idx}"])
+            if stream.language:
+                meta_flags.extend([f"-metadata:s:a:{idx}", f"language={stream.language}"])
+        for idx, stream in enumerate(in_mux_subs):
+            cmd.extend(["-map", f"0:s:{idx}"])
+            if stream.language:
+                meta_flags.extend([f"-metadata:s:s:{idx}", f"language={stream.language}"])
+        if not in_mux_audio and not in_mux_subs:
+            cmd.extend(["-map", "0:a?", "-map", "0:s?"])
 
     cmd.extend(["-map_metadata", "1", "-map_chapters", "1", "-c", "copy"])
-    for idx, stream in enumerate(first_item.audio_streams):
-        if stream.language:
-            cmd.extend([f"-metadata:s:a:{idx}", f"language={stream.language}"])
-    for idx, stream in enumerate(first_item.subtitle_streams):
-        if stream.language:
-            cmd.extend([f"-metadata:s:s:{idx}", f"language={stream.language}"])
+    cmd.extend(meta_flags)
     cmd.extend(["-f", "matroska", str(output_mka)])
     return cmd
 
@@ -140,10 +221,8 @@ def build_encode_cmd(
     mvc_base_view_r: bool,
     encoder: ResolvedEncoder,
     cq: int,
-    playlist: Playlist3D,
 ) -> list[str]:
     filtergraph = build_filtergraph(mode, mvc_base_view_r, encoder)
-    first_item = playlist.play_items[0]
     cmd = [
         ffmpeg_bin,
         "-hide_banner",
@@ -151,8 +230,6 @@ def build_encode_cmd(
         "-nostats",
         "-loglevel",
         "warning",
-        "-r",
-        "24000/1001",
         "-i",
         "-",
         "-i",
@@ -161,15 +238,19 @@ def build_encode_cmd(
         filtergraph,
         "-map",
         "[v]",
+        "-map",
+        "1:a?",
+        "-map",
+        "1:s?",
+        "-map_metadata",
+        "1",
+        "-map_chapters",
+        "1",
+        "-c:v",
+        encoder,
+        "-profile:v",
+        "main10",
     ]
-    for idx in range(len(first_item.audio_streams)):
-        cmd.extend(["-map", f"1:a:{idx}"])
-    for idx in range(len(first_item.subtitle_streams)):
-        cmd.extend(["-map", f"1:s:{idx}"])
-    if not first_item.audio_streams and not first_item.subtitle_streams:
-        cmd.extend(["-map", "1:a?", "-map", "1:s?"])
-
-    cmd.extend(["-map_metadata", "1", "-map_chapters", "1", "-c:v", encoder, "-profile:v", "main10"])
     if encoder == "hevc_nvenc":
         cmd.extend(
             [
@@ -229,10 +310,14 @@ def _terminate_procs(procs: list[subprocess.Popen[bytes]]) -> None:
                 proc.wait(timeout=5)
 
 
-def _read_stderr(proc: subprocess.Popen[bytes]) -> str:
-    if proc.stderr is None:
+def _read_log_tail(log_path: Path) -> str:
+    if not log_path.is_file():
         return ""
-    return proc.stderr.read().decode("utf-8", errors="replace").strip()
+    size = log_path.stat().st_size
+    with log_path.open("rb") as fh:
+        if size > _STDERR_TAIL_BYTES:
+            fh.seek(size - _STDERR_TAIL_BYTES)
+        return fh.read().decode("utf-8", errors="replace").strip()
 
 
 def convert_playlist(
@@ -247,6 +332,7 @@ def convert_playlist(
     pipe_bin: Path,
     decoder_bin: Path,
     ffmpeg_bin: str = "ffmpeg",
+    ffprobe_bin: str = "ffprobe",
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = output_path.parent / f".{output_path.name}.part"
@@ -267,9 +353,12 @@ def convert_playlist(
             ]
             concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+        first_m2ts = bdmv_dir / "STREAM" / playlist.play_items[0].base_clip
+        probed = probe_m2ts_streams(first_m2ts, ffprobe_bin)
+
         audio_subs_mka = work_dir / "audio_subs.mka"
         extract_cmd = build_extract_audio_subs_cmd(
-            ffmpeg_bin, bdmv_dir, playlist, concat_list, ffmeta_path, audio_subs_mka
+            ffmpeg_bin, bdmv_dir, playlist, concat_list, ffmeta_path, audio_subs_mka, probed
         )
         extract = subprocess.run(extract_cmd, capture_output=True, text=True, check=False)
         if extract.returncode != 0:
@@ -290,47 +379,55 @@ def convert_playlist(
             playlist.mvc_base_view_r,
             encoder,
             cq,
-            playlist,
         )
+
+        pipe_log = work_dir / "pipe.err"
+        decode_log = work_dir / "decode.err"
+        encode_log = work_dir / "encode.err"
 
         procs: list[subprocess.Popen[bytes]] = []
         success = False
         try:
-            pipe_proc = subprocess.Popen(
-                pipe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-            )
-            procs.append(pipe_proc)
-            decode_proc = subprocess.Popen(
-                decode_cmd,
-                stdin=pipe_proc.stdout,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            procs.append(decode_proc)
-            if pipe_proc.stdout is not None:
-                pipe_proc.stdout.close()
+            with (
+                pipe_log.open("wb") as pipe_err,
+                decode_log.open("wb") as decode_err,
+                encode_log.open("wb") as encode_err,
+            ):
+                pipe_proc = subprocess.Popen(
+                    pipe_cmd, stdout=subprocess.PIPE, stderr=pipe_err
+                )
+                procs.append(pipe_proc)
+                decode_proc = subprocess.Popen(
+                    decode_cmd,
+                    stdin=pipe_proc.stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=decode_err,
+                )
+                procs.append(decode_proc)
+                if pipe_proc.stdout is not None:
+                    pipe_proc.stdout.close()
 
-            encode_proc = subprocess.Popen(
-                encode_cmd,
-                stdin=decode_proc.stdout,
-                stderr=subprocess.PIPE,
-            )
-            procs.append(encode_proc)
-            if decode_proc.stdout is not None:
-                decode_proc.stdout.close()
+                encode_proc = subprocess.Popen(
+                    encode_cmd,
+                    stdin=decode_proc.stdout,
+                    stderr=encode_err,
+                )
+                procs.append(encode_proc)
+                if decode_proc.stdout is not None:
+                    decode_proc.stdout.close()
 
-            enc_rc = encode_proc.wait()
-            dec_rc = decode_proc.wait()
-            pipe_rc = pipe_proc.wait()
+                enc_rc = encode_proc.wait()
+                dec_rc = decode_proc.wait()
+                pipe_rc = pipe_proc.wait()
 
             if pipe_rc != 0 or dec_rc != 0 or enc_rc != 0:
                 details = []
                 if pipe_rc != 0:
-                    details.append(f"m2ts_mvc_pipe ({pipe_rc}): {_read_stderr(pipe_proc)}")
+                    details.append(f"m2ts_mvc_pipe ({pipe_rc}): {_read_log_tail(pipe_log)}")
                 if dec_rc != 0:
-                    details.append(f"edge264mvc_test ({dec_rc}): {_read_stderr(decode_proc)}")
+                    details.append(f"edge264mvc_test ({dec_rc}): {_read_log_tail(decode_log)}")
                 if enc_rc != 0:
-                    details.append(f"ffmpeg ({enc_rc}): {_read_stderr(encode_proc)}")
+                    details.append(f"ffmpeg ({enc_rc}): {_read_log_tail(encode_log)}")
                 raise PipelineError("Conversion failed: " + " | ".join(details))
 
             os.replace(part_path, output_path)

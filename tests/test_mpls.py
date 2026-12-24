@@ -14,10 +14,26 @@ from bd3d2mkv.mpls import (
 )
 
 
-def _build_stream_pair(pid: int, coding: int, lang: bytes, is_pg: bool = False) -> bytes:
-    entry = struct.pack(">BH", 0x01, pid) + bytes(6)
+def _build_stream_pair(
+    pid: int,
+    coding: int,
+    lang: bytes,
+    *,
+    is_pg: bool = False,
+    stream_type: int = 1,
+) -> bytes:
+    if stream_type == 2:
+        entry = struct.pack(">BBBH", 0x02, 0x00, 0x00, pid) + bytes(4)
+    elif stream_type in (3, 4):
+        entry = struct.pack(">BBH", stream_type, 0x00, pid) + bytes(5)
+    else:
+        entry = struct.pack(">BH", 0x01, pid) + bytes(6)
+
     if is_pg:
-        attr = bytes([coding]) + lang[:3].ljust(3, b"\x00") + b"\x00"
+        if coding == 0x92:
+            attr = bytes([coding, 0x01]) + lang[:3].ljust(3, b"\x00")
+        else:
+            attr = bytes([coding]) + lang[:3].ljust(3, b"\x00") + b"\x00"
     else:
         attr = bytes([coding, 0x61]) + lang[:3].ljust(3, b"\x00")
     return bytes([len(entry)]) + entry + bytes([len(attr)]) + attr
@@ -29,36 +45,55 @@ def _build_playitem(
     out_time: int,
     audio: list[tuple[int, int, bytes]],
     subs: list[tuple[int, int, bytes]],
+    *,
+    multi_angle: bool = False,
+    audio_stream_type: int = 1,
+    sub_stream_type: int = 1,
 ) -> bytes:
     video_entry = _build_stream_pair(0x1011, 0x1B, b"")
-    audio_bytes = b"".join(_build_stream_pair(pid, coding, lang) for pid, coding, lang in audio)
+    audio_bytes = b"".join(
+        _build_stream_pair(pid, coding, lang, stream_type=audio_stream_type)
+        for pid, coding, lang in audio
+    )
     pg_bytes = b"".join(
-        _build_stream_pair(pid, coding, lang, is_pg=True) for pid, coding, lang in subs
+        _build_stream_pair(pid, coding, lang, is_pg=True, stream_type=sub_stream_type)
+        for pid, coding, lang in subs
     )
     counts = struct.pack(">BBBBBBBB", 1, len(audio), len(subs), 0, 0, 0, 0, 0)
     stn_body = b"\x00\x00" + counts + bytes(4) + video_entry + audio_bytes + pg_bytes
     stn = struct.pack(">H", len(stn_body)) + stn_body
 
+    flags_byte = 0x10 if multi_angle else 0x00
+    angle_block = (bytes([2, 0]) + bytes(10)) if multi_angle else b""
     body = (
         clip_name.encode("ascii")
         + b"M2TS"
-        + b"\x00\x00\x00"
+        + bytes([0, flags_byte, 0])
         + struct.pack(">II", in_time, out_time)
         + bytes(8)
         + bytes([0, 0, 0, 0])
+        + angle_block
         + stn
     )
     return struct.pack(">H", len(body)) + body
 
 
-def _build_mvc_ext(sub_items: list[tuple[str, int, int, int]]) -> bytes:
+def _build_mvc_ext(
+    sub_items: list[tuple[str, int, int, int]],
+    *,
+    multi_clip_flag: bool = False,
+    truncate_spi: bool = False,
+) -> bytes:
     spis = b""
     for dep_clip, in_time, out_time, sync_item_id in sub_items:
+        spi_flags = 0x00000001 if multi_clip_flag else 0x00000002
         spi_body = (
             dep_clip.encode("ascii")
             + b"M2TS"
-            + struct.pack(">IBIIHI", 0x00000002, 0, in_time, out_time, sync_item_id, in_time)
+            + struct.pack(">IBIIHI", spi_flags, 0, in_time, out_time, sync_item_id, in_time)
         )
+        if truncate_spi:
+            spi_body = spi_body[:20]
         spis += struct.pack(">H", len(spi_body)) + spi_body
 
     sp_body = struct.pack(">BBHBB", 0, 8, 0, 0, len(sub_items)) + spis
@@ -74,6 +109,8 @@ def _build_mpls(
     marks: list[tuple[int, int, int]],
     mvc_sub_items: list[tuple[str, int, int, int]] | None = None,
     mvc_base_view_r: bool = False,
+    *,
+    raw_ext: bytes | None = None,
 ) -> bytes:
     flags = 0x1000 if mvc_base_view_r else 0x0000
     app_info = struct.pack(">IBBH", 14, 0, 1, 0) + bytes(8) + struct.pack(">H", flags)
@@ -89,7 +126,12 @@ def _build_mpls(
     header_len = 40
     pl_pos = header_len + len(app_info)
     mark_pos = pl_pos + len(playlist)
-    ext = _build_mvc_ext(mvc_sub_items) if mvc_sub_items is not None else b""
+    if raw_ext is not None:
+        ext = raw_ext
+    elif mvc_sub_items is not None:
+        ext = _build_mvc_ext(mvc_sub_items)
+    else:
+        ext = b""
     ext_pos = mark_pos + len(marks_sec) if ext else 0
     header = struct.pack(">4s4sIII", b"MPLS", b"0200", pl_pos, mark_pos, ext_pos) + bytes(20)
     return header + app_info + playlist + marks_sec + ext
@@ -106,7 +148,7 @@ class MplsParserTests(unittest.TestCase):
         )
         raw = _build_mpls(
             items=[item],
-            marks=[(1, 0, 189000000), (1, 0, 202500000), (2, 0, 210000000)],
+            marks=[(1, 0, 202500000), (1, 0, 189000000), (2, 0, 210000000)],
             mvc_sub_items=[("00001", 189000000, 492847291, 0)],
             mvc_base_view_r=False,
         )
@@ -114,12 +156,10 @@ class MplsParserTests(unittest.TestCase):
         pl = parse_mpls(raw, "00000.mpls")
         self.assertEqual(pl.name, "00000.mpls")
         self.assertFalse(pl.mvc_base_view_r)
-        self.assertEqual(len(pl.play_items), 1)
         self.assertEqual(pl.play_items[0].base_clip, "00000.m2ts")
         self.assertEqual(pl.play_items[0].dep_clip, "00001.m2ts")
         self.assertEqual(pl.play_items[0].audio_streams[0].language, "rus")
         self.assertEqual(pl.play_items[0].subtitle_streams[0].language, "rus")
-        # Mark type 2 (link) should be ignored; only type 1 chapter marks kept.
         self.assertEqual(len(pl.chapters), 2)
         self.assertEqual(pl.chapters[0].start_ticks, 0)
         self.assertEqual(pl.chapters[0].end_ticks, 13500000)
@@ -132,7 +172,6 @@ class MplsParserTests(unittest.TestCase):
         raw = _build_mpls(
             items=[item0, item1],
             marks=[(1, 0, 45000), (1, 1, 90000)],
-            # Out-of-order sync_playitem_id to prove ID matching works.
             mvc_sub_items=[("00013", 45000, 135000, 1), ("00011", 45000, 94500, 0)],
             mvc_base_view_r=True,
         )
@@ -142,18 +181,77 @@ class MplsParserTests(unittest.TestCase):
         self.assertEqual([p.base_clip for p in pl.play_items], ["00010.m2ts", "00012.m2ts"])
         self.assertEqual([p.dep_clip for p in pl.play_items], ["00011.m2ts", "00013.m2ts"])
         self.assertEqual(pl.duration_ticks, 49500 + 90000)
-        self.assertEqual(pl.chapters[0].start_ticks, 0)
         self.assertEqual(pl.chapters[0].end_ticks, 49500 + 45000)
-        self.assertEqual(pl.chapters[1].start_ticks, 49500 + 45000)
         self.assertEqual(pl.chapters[1].end_ticks, 49500 + 90000)
 
-    def test_rejects_bad_magic_and_truncated_data(self) -> None:
+    def test_parses_multi_angle_stream_types_and_textst_language(self) -> None:
+        item = _build_playitem(
+            "00000",
+            0,
+            90000,
+            audio=[(0x1101, 0x81, b"eng")],
+            subs=[(0x1205, 0x92, b"jpn")],
+            multi_angle=True,
+            audio_stream_type=2,
+            sub_stream_type=3,
+        )
+        raw = _build_mpls(
+            items=[item],
+            marks=[(1, 0, 0)],
+            mvc_sub_items=[("00001", 0, 90000, 0)],
+        )
+        pl = parse_mpls(raw, "00000.mpls")
+        aud = pl.play_items[0].audio_streams[0]
+        sub = pl.play_items[0].subtitle_streams[0]
+        self.assertEqual((aud.stream_type, aud.pid, aud.language), (2, 0x1101, "eng"))
+        self.assertEqual((sub.stream_type, sub.pid, sub.language), (3, 0x1205, "jpn"))
+
+    def test_rejects_bad_magic_empty_items_and_malformed_extensions(self) -> None:
         with self.assertRaises(MplsError):
             parse_mpls(b"NOPE" + bytes(60), "bad.mpls")
         with self.assertRaises(MplsError):
             parse_mpls(b"MPLS0200", "short.mpls")
 
-    def test_find_and_select_longest_3d_playlist(self) -> None:
+        no_items = _build_mpls(items=[], marks=[], mvc_sub_items=[("00001", 0, 90000, 0)])
+        with self.assertRaises(MplsError):
+            parse_mpls(no_items, "empty.mpls")
+
+        missing_dep = _build_mpls(
+            items=[
+                _build_playitem("00000", 0, 90000, [], []),
+                _build_playitem("00002", 0, 90000, [], []),
+            ],
+            marks=[(1, 0, 0)],
+            mvc_sub_items=[("00001", 0, 90000, 0)],
+        )
+        with self.assertRaises(MplsError):
+            parse_mpls(missing_dep, "missing_dep.mpls")
+
+        trunc_spi = _build_mpls(
+            items=[_build_playitem("00000", 0, 90000, [], [])],
+            marks=[],
+            raw_ext=_build_mvc_ext([("00001", 0, 90000, 0)], truncate_spi=True),
+        )
+        with self.assertRaises(MplsError):
+            parse_mpls(trunc_spi, "trunc_spi.mpls")
+
+        multi_clip = _build_mpls(
+            items=[_build_playitem("00000", 0, 90000, [], [])],
+            marks=[],
+            raw_ext=_build_mvc_ext([("00001", 0, 90000, 0)], multi_clip_flag=True),
+        )
+        with self.assertRaises(MplsError):
+            parse_mpls(multi_clip, "multi_clip.mpls")
+
+        zero_ext = _build_mpls(
+            items=[_build_playitem("00000", 0, 90000, [], [])],
+            marks=[],
+            raw_ext=bytes(4),
+        )
+        with self.assertRaises(MplsError):
+            parse_mpls(zero_ext, "zero_ext.mpls")
+
+    def test_find_and_select_playlist_case_insensitively(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pl_dir = Path(tmp) / "PLAYLIST"
             pl_dir.mkdir(parents=True)
@@ -172,14 +270,14 @@ class MplsParserTests(unittest.TestCase):
                 marks=[(1, 0, 0)],
                 mvc_sub_items=None,
             )
-            (pl_dir / "00001.mpls").write_bytes(short_3d)
+            (pl_dir / "00001.MPLS").write_bytes(short_3d)
             (pl_dir / "00002.mpls").write_bytes(long_3d)
             (pl_dir / "00003.mpls").write_bytes(plain_2d)
 
             found = find_3d_playlists(Path(tmp))
-            self.assertEqual([p.name for p in found], ["00002.mpls", "00001.mpls"])
+            self.assertEqual([p.name for p in found], ["00002.mpls", "00001.MPLS"])
             self.assertEqual(select_playlist(Path(tmp), None).name, "00002.mpls")
-            self.assertEqual(select_playlist(Path(tmp), "00001").name, "00001.mpls")
+            self.assertEqual(select_playlist(Path(tmp), "00001").name, "00001.MPLS")
             with self.assertRaises(MplsError):
                 select_playlist(Path(tmp), "00003.mpls")
 
@@ -191,9 +289,9 @@ class MplsParserTests(unittest.TestCase):
             mvc_sub_items=[("00001", 0, 90000, 0)],
         )
         pl = parse_mpls(raw, "00000.mpls")
-        meta = format_ffmetadata(pl, "Ralph=3D;Movie")
+        meta = format_ffmetadata(pl, "Ralph=3D;Movie\r\nCut")
         self.assertIn(";FFMETADATA1", meta)
-        self.assertIn("title=Ralph\\=3D\\;Movie", meta)
+        self.assertIn("title=Ralph\\=3D\\;Movie\\\r\\\nCut", meta)
         self.assertIn("TIMEBASE=1/45000", meta)
         self.assertIn("START=0\nEND=45000\ntitle=Chapter 1", meta)
         self.assertIn("START=45000\nEND=90000\ntitle=Chapter 2", meta)

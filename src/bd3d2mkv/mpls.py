@@ -16,6 +16,7 @@ class StreamInfo:
     pid: int
     coding: int
     language: str
+    stream_type: int = 1
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,19 @@ def _decode_lang(raw: bytes) -> str:
     return ""
 
 
+def _parse_stream_pid(entry: bytes) -> tuple[int, int]:
+    if not entry:
+        return 0, 0
+    stream_type = entry[0]
+    if stream_type == 1 and len(entry) >= 3:
+        return stream_type, struct.unpack(">H", entry[1:3])[0]
+    if stream_type == 2 and len(entry) >= 5:
+        return stream_type, struct.unpack(">H", entry[3:5])[0]
+    if stream_type in (3, 4) and len(entry) >= 4:
+        return stream_type, struct.unpack(">H", entry[2:4])[0]
+    return stream_type, 0
+
+
 def _parse_stream_list(
     item: bytes,
     pos: int,
@@ -94,13 +108,17 @@ def _parse_stream_list(
         attr = _require(item, pos + 1, attr_len, "stream attr")
         pos += 1 + attr_len
 
-        pid = struct.unpack(">H", entry[1:3])[0] if len(entry) >= 3 else 0
+        stream_type, pid = _parse_stream_pid(entry)
         coding = attr[0] if len(attr) >= 1 else 0
         if is_pg:
-            lang = _decode_lang(attr[1:4]) if len(attr) >= 4 else ""
+            if coding == 0x92:
+                # textST stores character_code at attr[1] and ISO 639-2 language at attr[2:5].
+                lang = _decode_lang(attr[2:5]) if len(attr) >= 5 else ""
+            else:
+                lang = _decode_lang(attr[1:4]) if len(attr) >= 4 else ""
         else:
             lang = _decode_lang(attr[2:5]) if len(attr) >= 5 else ""
-        streams.append(StreamInfo(pid=pid, coding=coding, language=lang))
+        streams.append(StreamInfo(pid=pid, coding=coding, language=lang, stream_type=stream_type))
     return streams, pos
 
 
@@ -151,8 +169,11 @@ def _parse_play_items(data: bytes, pl_pos: int) -> list[_RawPlayItem]:
 def _parse_mvc_subpath_clips(data: bytes, ext_pos: int) -> dict[int, str]:
     if ext_pos == 0:
         return {}
-    _ext_len, _data_start, _r0, _r1, _r2, num_entries = struct.unpack(
-        ">IIBBBB", _require(data, ext_pos, 12, "ExtensionData header")
+    ext_len = struct.unpack(">I", _require(data, ext_pos, 4, "ExtensionData length"))[0]
+    if ext_len == 0:
+        return {}
+    _data_start, _r0, _r1, _r2, num_entries = struct.unpack(
+        ">IBBBB", _require(data, ext_pos + 4, 8, "ExtensionData header")
     )
     clips: dict[int, str] = {}
     pos = ext_pos + 12
@@ -174,19 +195,20 @@ def _parse_mvc_subpath_clips(data: bytes, ext_pos: int) -> dict[int, str]:
             )
             r = q + 10
             if sp_type == 8:
-                for spi_idx in range(num_spi):
+                for _ in range(num_spi):
                     spi_len = struct.unpack(
                         ">H", _require(sp_data, r, 2, "SubPlayItem length")
                     )[0]
                     spi = _require(sp_data, r + 2, spi_len, "SubPlayItem")
                     r += 2 + spi_len
-                    clip_name = _require(spi, 0, 5, "MVC clip name").decode(
-                        "ascii", errors="ignore"
-                    )
-                    if len(spi) >= 24:
-                        sync_item_id = struct.unpack(">H", spi[22:24])[0]
-                    else:
-                        sync_item_id = spi_idx
+                    if len(spi) < 24:
+                        raise MplsError(
+                            f"Truncated MVC SubPlayItem (need >= 24 bytes, got {len(spi)})"
+                        )
+                    if (spi[12] & 0x01) != 0:
+                        raise MplsError("Multi-clip MVC SubPlayItem entries are not supported")
+                    clip_name = spi[0:5].decode("ascii", errors="ignore")
+                    sync_item_id = struct.unpack(">H", spi[22:24])[0]
                     clips[sync_item_id] = f"{clip_name}.m2ts"
             q += 4 + sp_len
     return clips
@@ -201,7 +223,7 @@ def _parse_chapters(data: bytes, mark_pos: int, play_items: list[PlayItem]) -> t
         acc += item.duration_ticks
     total_ticks = acc
 
-    mark_starts: list[int] = []
+    collected: set[int] = set()
     mpos = mark_pos + 6
     for _ in range(num_marks):
         _res, mtype, item_ref, mtime, _entry_es, _dur = struct.unpack(
@@ -210,11 +232,11 @@ def _parse_chapters(data: bytes, mark_pos: int, play_items: list[PlayItem]) -> t
         mpos += 14
         if mtype != 1 or item_ref >= len(play_items):
             continue
-        rel = offsets[item_ref] + max(0, mtime - play_items[item_ref].in_time)
-        rel = min(rel, total_ticks)
-        if not mark_starts or rel > mark_starts[-1]:
-            mark_starts.append(rel)
+        item = play_items[item_ref]
+        local_rel = min(max(0, mtime - item.in_time), item.duration_ticks)
+        collected.add(offsets[item_ref] + local_rel)
 
+    mark_starts = sorted(collected)
     if not mark_starts and total_ticks > 0:
         mark_starts = [0]
 
@@ -237,6 +259,9 @@ def parse_mpls(data: bytes, name: str) -> Playlist3D:
     mvc_base_view_r = ((app_flags >> 12) & 1) == 1
 
     raw_items = _parse_play_items(data, pl_pos)
+    if not raw_items:
+        raise MplsError(f"{name}: playlist contains no PlayItems")
+
     dep_clips = _parse_mvc_subpath_clips(data, ext_pos)
     if not dep_clips:
         raise MplsError(f"{name}: playlist does not contain a 3D MVC extension subpath")
@@ -285,24 +310,31 @@ def find_3d_playlists(bdmv_dir: Path) -> list[Playlist3D]:
 
 
 def select_playlist(bdmv_dir: Path, playlist_name: str | None) -> Playlist3D:
+    playlist_dir = bdmv_dir / "PLAYLIST"
     if playlist_name is not None:
         normalized = playlist_name.strip()
         if not normalized.lower().endswith(".mpls"):
             normalized = f"{normalized}.mpls"
-        target = bdmv_dir / "PLAYLIST" / normalized
-        if not target.is_file():
-            raise MplsError(f"Playlist not found: {target}")
+        if not playlist_dir.is_dir():
+            raise MplsError(f"Missing PLAYLIST directory in {bdmv_dir}")
+        target_lower = normalized.lower()
+        target = next(
+            (p for p in playlist_dir.iterdir() if p.is_file() and p.name.lower() == target_lower),
+            None,
+        )
+        if target is None:
+            raise MplsError(f"Playlist not found: {playlist_dir / normalized}")
         return parse_mpls(target.read_bytes(), target.name)
 
     playlists = find_3d_playlists(bdmv_dir)
     if not playlists:
-        raise MplsError(f"No 3D MVC playlists found in {bdmv_dir / 'PLAYLIST'}")
+        raise MplsError(f"No 3D MVC playlists found in {playlist_dir}")
     return playlists[0]
 
 
 def _escape_ffmeta(value: str) -> str:
     out = value.replace("\\", "\\\\")
-    for ch in ("=", ";", "#", "\n"):
+    for ch in ("=", ";", "#", "\r", "\n"):
         out = out.replace(ch, f"\\{ch}")
     return out
 

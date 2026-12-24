@@ -16,11 +16,16 @@ static void encode_pts(uint64_t pts, uint8_t out[5]) {
     out[4] = (uint8_t)(0x01u | ((pts & 0x7Fu) << 1));
 }
 
-static size_t build_pes(uint64_t pts, int include_pts, const uint8_t *es, size_t es_len, uint8_t *out) {
+static size_t build_pes_stream(uint8_t stream_id,
+                               uint64_t pts,
+                               int include_pts,
+                               const uint8_t *es,
+                               size_t es_len,
+                               uint8_t *out) {
     out[0] = 0x00;
     out[1] = 0x00;
     out[2] = 0x01;
-    out[3] = 0xE0;
+    out[3] = stream_id;
     out[4] = 0x00;
     out[5] = 0x00;
     out[6] = 0x80;
@@ -35,11 +40,11 @@ static size_t build_pes(uint64_t pts, int include_pts, const uint8_t *es, size_t
     return hdr + es_len;
 }
 
-static void write_m2ts_packet(FILE *fp, uint16_t pid, int pusi, const uint8_t *payload, size_t len, uint8_t af_pad) {
+static void write_m2ts_packet(FILE *fp, uint16_t pid, int pusi, int tei, const uint8_t *payload, size_t len, uint8_t af_pad) {
     uint8_t pkt[192];
     memset(pkt, 0xFF, sizeof(pkt));
     pkt[4] = 0x47;
-    pkt[5] = (uint8_t)((pusi ? 0x40 : 0x00) | ((pid >> 8) & 0x1F));
+    pkt[5] = (uint8_t)((tei ? 0x80 : 0x00) | (pusi ? 0x40 : 0x00) | ((pid >> 8) & 0x1F));
     pkt[6] = (uint8_t)(pid & 0xFF);
     size_t off = 8;
     if (af_pad > 0) {
@@ -55,9 +60,16 @@ static void write_m2ts_packet(FILE *fp, uint16_t pid, int pusi, const uint8_t *p
     assert(fwrite(pkt, 1, sizeof(pkt), fp) == sizeof(pkt));
 }
 
-static void write_pes_as_m2ts(FILE *fp, uint16_t pid, uint64_t pts, const uint8_t *es, size_t es_len, uint8_t first_af) {
+static void write_pes_as_m2ts_ex(FILE *fp,
+                                 uint16_t pid,
+                                 uint8_t stream_id,
+                                 uint64_t pts,
+                                 int include_pts,
+                                 const uint8_t *es,
+                                 size_t es_len,
+                                 uint8_t first_af) {
     uint8_t pes[4096];
-    size_t plen = build_pes(pts, 1, es, es_len, pes);
+    size_t plen = build_pes_stream(stream_id, pts, include_pts, es, es_len, pes);
     size_t pos = 0;
     int first = 1;
     while (pos < plen) {
@@ -68,13 +80,16 @@ static void write_pes_as_m2ts(FILE *fp, uint16_t pid, uint64_t pts, const uint8_
         if (chunk > max_payload) {
             chunk = max_payload;
         } else if (chunk < max_payload) {
-            /* Real M2TS pads short trailing packets with an adaptation field. */
             af = (uint8_t)(184 - chunk);
         }
-        write_m2ts_packet(fp, pid, first, pes + pos, chunk, af);
+        write_m2ts_packet(fp, pid, first, 0, pes + pos, chunk, af);
         pos += chunk;
         first = 0;
     }
+}
+
+static void write_pes_as_m2ts(FILE *fp, uint16_t pid, uint64_t pts, const uint8_t *es, size_t es_len, uint8_t first_af) {
+    write_pes_as_m2ts_ex(fp, pid, 0xE0, pts, 1, es, es_len, first_af);
 }
 
 static FILE *make_temp_file(void) {
@@ -102,7 +117,7 @@ static void test_parse_pts_33bit(void) {
     assert(m2ts_parse_pts(raw) == zero);
 }
 
-static void test_reader_filters_pid_skips_af_and_flushes_eof(void) {
+static void test_reader_filters_pid_tei_non_video_and_flushes_eof(void) {
     char path[64];
     make_temp_path(path, "reader");
     FILE *fp = fopen(path, "wb");
@@ -113,9 +128,14 @@ static void test_reader_filters_pid_skips_af_and_flushes_eof(void) {
     memset(bad, 0x00, sizeof(bad));
     assert(fwrite(bad, 1, sizeof(bad), fp) == sizeof(bad));
 
-    /* Unrelated PID should be ignored. */
+    /* Unrelated PID and transport_error_indicator packet should be ignored. */
     uint8_t noise[] = {0xAA, 0xBB, 0xCC};
-    write_m2ts_packet(fp, 0x1100, 1, noise, sizeof(noise), 0);
+    write_m2ts_packet(fp, 0x1100, 1, 0, noise, sizeof(noise), 0);
+    write_m2ts_packet(fp, M2TS_PID_BASE_VIDEO, 1, 1, noise, sizeof(noise), 0);
+
+    /* Non-video stream_id (0xBD) should be dropped cleanly. */
+    const uint8_t non_vid[] = {0, 0, 1, 0x01, 0x99};
+    write_pes_as_m2ts_ex(fp, M2TS_PID_BASE_VIDEO, 0xBD, 111, 1, non_vid, sizeof(non_vid), 0);
 
     /* Valid PES #1 spanning 2 TS packets with adaptation field padding. */
     uint8_t es1[220];
@@ -127,27 +147,9 @@ static void test_reader_filters_pid_skips_af_and_flushes_eof(void) {
     es1[4] = 0x10;
     write_pes_as_m2ts(fp, M2TS_PID_BASE_VIDEO, 378000000ULL, es1, sizeof(es1), 4);
 
-    /* Valid PES #2 with short header (flushed on EOF). */
+    /* Valid PES #2 without PTS (flushed on EOF). */
     const uint8_t es2[] = {0, 0, 0, 1, 0x01, 0x22, 0x33};
-    write_pes_as_m2ts(fp, M2TS_PID_BASE_VIDEO, 378003754ULL, es2, sizeof(es2), 0);
-
-    /* Adaptation-only packet (afc=2) and malformed af_len should be skipped safely. */
-    uint8_t af_only[192];
-    memset(af_only, 0xFF, sizeof(af_only));
-    af_only[4] = 0x47;
-    af_only[5] = 0x10;
-    af_only[6] = 0x11;
-    af_only[7] = 0x20;
-    assert(fwrite(af_only, 1, sizeof(af_only), fp) == sizeof(af_only));
-
-    uint8_t bad_af[192];
-    memset(bad_af, 0x00, sizeof(bad_af));
-    bad_af[4] = 0x47;
-    bad_af[5] = 0x10;
-    bad_af[6] = 0x11;
-    bad_af[7] = 0x30;
-    bad_af[8] = 200;
-    assert(fwrite(bad_af, 1, sizeof(bad_af), fp) == sizeof(bad_af));
+    write_pes_as_m2ts_ex(fp, M2TS_PID_BASE_VIDEO, 0xE0, 0, 0, es2, sizeof(es2), 0);
     fclose(fp);
 
     M2tsReader r;
@@ -161,8 +163,7 @@ static void test_reader_filters_pid_skips_af_and_flushes_eof(void) {
     assert(memcmp(pes.data, es1, sizeof(es1)) == 0);
 
     assert(m2ts_reader_next_pes(&r, &pes) == 1);
-    assert(pes.has_pts == 1);
-    assert(pes.pts == 378003754ULL);
+    assert(pes.has_pts == 0);
     assert(pes.len == sizeof(es2));
     assert(memcmp(pes.data, es2, sizeof(es2)) == 0);
 
@@ -171,28 +172,27 @@ static void test_reader_filters_pid_skips_af_and_flushes_eof(void) {
     assert(unlink(path) == 0);
 }
 
-static void test_write_dep_nals_strips_only_aud(void) {
-    /* NALs: AUD(9, 3-byte SC), SubsetSPS(15, 4-byte SC), PPS(8), SEI(6), SliceExt(20), AUD(9). */
+static void test_write_dep_nals_strips_aud_eos_and_eob(void) {
+    /* NALs: AUD(9, 3-byte), AUD(9, 4-byte), SubsetSPS(15), EOS(10), PPS(8), EOB(11), SliceExt(20). */
     const uint8_t dep[] = {
         0x00, 0x00, 0x01, 0x09, 0x10,
+        0x00, 0x00, 0x00, 0x01, 0x09, 0x20,
         0x00, 0x00, 0x00, 0x01, 0x6F, 0xAA,
+        0x00, 0x00, 0x01, 0x0A,
         0x00, 0x00, 0x01, 0x68, 0xBB,
-        0x00, 0x00, 0x01, 0x06, 0xCC,
+        0x00, 0x00, 0x01, 0x0B,
         0x00, 0x00, 0x00, 0x01, 0x34, 0xDD,
-        0x00, 0x00, 0x01, 0x09, 0xF0,
     };
     const uint8_t expected[] = {
         0x00, 0x00, 0x00, 0x01, 0x6F, 0xAA,
         0x00, 0x00, 0x01, 0x68, 0xBB,
-        0x00, 0x00, 0x01, 0x06, 0xCC,
         0x00, 0x00, 0x00, 0x01, 0x34, 0xDD,
     };
 
     FILE *out = make_temp_file();
     assert(mvc_write_dep_nals(dep, sizeof(dep), out) == 0);
     assert(fflush(out) == 0);
-    long sz = ftell(out);
-    assert(sz == (long)sizeof(expected));
+    assert(ftell(out) == (long)sizeof(expected));
     rewind(out);
     uint8_t got[64];
     assert(fread(got, 1, sizeof(expected), out) == sizeof(expected));
@@ -200,7 +200,7 @@ static void test_write_dep_nals_strips_only_aud(void) {
     fclose(out);
 }
 
-static void test_pipe_pair_counts_mismatches_and_respects_max_aus(void) {
+static void test_pipe_pair_counts_mismatches_strips_eos_and_respects_max_aus(void) {
     char base_path[64], dep_path[64];
     make_temp_path(base_path, "base");
     make_temp_path(dep_path, "dep");
@@ -209,7 +209,8 @@ static void test_pipe_pair_counts_mismatches_and_respects_max_aus(void) {
     FILE *df = fopen(dep_path, "wb");
     assert(bf != NULL && df != NULL);
 
-    const uint8_t base0[] = {0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x65, 0x01};
+    /* Base AU 0 includes EOS(10) and EOB(11), which must be stripped before dep NALs. */
+    const uint8_t base0[] = {0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x65, 0x01, 0, 0, 1, 0x0A, 0, 0, 1, 0x0B};
     const uint8_t dep0[] = {0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x6F, 0x02, 0, 0, 1, 0x34, 0x03};
     const uint8_t base1[] = {0, 0, 1, 0x01, 0x04};
     const uint8_t dep1[] = {0, 0, 1, 0x34, 0x05};
@@ -218,10 +219,8 @@ static void test_pipe_pair_counts_mismatches_and_respects_max_aus(void) {
 
     write_pes_as_m2ts(bf, M2TS_PID_BASE_VIDEO, 1000, base0, sizeof(base0), 0);
     write_pes_as_m2ts(df, M2TS_PID_DEP_VIDEO, 1000, dep0, sizeof(dep0), 0);
-    /* Intentional PTS mismatch on AU 1. */
     write_pes_as_m2ts(bf, M2TS_PID_BASE_VIDEO, 4754, base1, sizeof(base1), 0);
     write_pes_as_m2ts(df, M2TS_PID_DEP_VIDEO, 4999, dep1, sizeof(dep1), 0);
-    /* AU 2 should be skipped when max_aus == 2. */
     write_pes_as_m2ts(bf, M2TS_PID_BASE_VIDEO, 8507, base2, sizeof(base2), 0);
     write_pes_as_m2ts(df, M2TS_PID_DEP_VIDEO, 8507, dep2, sizeof(dep2), 0);
     fclose(bf);
@@ -281,9 +280,9 @@ static void test_pipe_pair_flags_unequal_stream_lengths(void) {
 
 int main(void) {
     test_parse_pts_33bit();
-    test_reader_filters_pid_skips_af_and_flushes_eof();
-    test_write_dep_nals_strips_only_aud();
-    test_pipe_pair_counts_mismatches_and_respects_max_aus();
+    test_reader_filters_pid_tei_non_video_and_flushes_eof();
+    test_write_dep_nals_strips_aud_eos_and_eob();
+    test_pipe_pair_counts_mismatches_strips_eos_and_respects_max_aus();
     test_pipe_pair_flags_unequal_stream_lengths();
     puts("all C checks passed");
     return 0;

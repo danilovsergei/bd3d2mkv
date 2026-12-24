@@ -3,17 +3,24 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-_LOOP_RE = re.compile(r"(/dev/loop\d+)")
+_LOOP_RE = re.compile(r"\bas\s+(/dev/loop\d+)")
 _MOUNT_RE = re.compile(r"\bat\s+(.+?)\.?$")
 
 
 class SourceError(RuntimeError):
     """Raised when a Blu-ray ISO or BDMV directory cannot be opened or mounted."""
+
+
+def _c_locale_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    return env
 
 
 def _validate_bdmv_dir(candidate: Path) -> Path:
@@ -27,7 +34,9 @@ def _validate_bdmv_dir(candidate: Path) -> Path:
 
 def _run_cmd(cmd: list[str], action: str) -> str:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, env=_c_locale_env()
+        )
     except OSError as exc:
         raise SourceError(f"Failed to {action}: {exc}") from exc
     if proc.returncode != 0:
@@ -36,12 +45,17 @@ def _run_cmd(cmd: list[str], action: str) -> str:
     return proc.stdout.strip()
 
 
-def _cleanup_quietly(cmd: list[str]) -> None:
+def _cleanup_warn(cmd: list[str], action: str) -> None:
     try:
-        subprocess.run(cmd, capture_output=True, text=True, check=False)
-    except OSError:
-        # Best-effort teardown during unwind so the primary error is preserved.
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, env=_c_locale_env()
+        )
+    except OSError as exc:
+        print(f"Warning: failed to {action}: {exc}", file=sys.stderr)
         return
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        print(f"Warning: failed to {action}: {detail}", file=sys.stderr)
 
 
 @contextmanager
@@ -54,12 +68,11 @@ def _mount_iso_root(iso_path: Path) -> Iterator[Path]:
         yield _validate_bdmv_dir(mnt_dir)
     finally:
         if mounted:
-            _cleanup_quietly(["umount", str(mnt_dir)])
+            _cleanup_warn(["umount", str(mnt_dir)], f"unmount {mnt_dir}")
         try:
             mnt_dir.rmdir()
-        except OSError:
-            # Directory may remain busy if unmount failed; do not mask primary error.
-            pass
+        except OSError as exc:
+            print(f"Warning: failed to remove mount directory {mnt_dir}: {exc}", file=sys.stderr)
 
 
 @contextmanager
@@ -88,8 +101,8 @@ def _mount_iso_udisks(iso_path: Path) -> Iterator[Path]:
     finally:
         if loop_dev is not None:
             if mounted:
-                _cleanup_quietly(["udisksctl", "unmount", "-b", loop_dev])
-            _cleanup_quietly(["udisksctl", "loop-delete", "-b", loop_dev])
+                _cleanup_warn(["udisksctl", "unmount", "-b", loop_dev], f"unmount {loop_dev}")
+            _cleanup_warn(["udisksctl", "loop-delete", "-b", loop_dev], f"delete {loop_dev}")
 
 
 @contextmanager

@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bd3d2mkv.cli import default_output_path, main
+from bd3d2mkv.cli import _is_executable_file, default_output_path, main
 from bd3d2mkv.mpls import Chapter, PlayItem, Playlist3D, StreamInfo
 
 
@@ -30,10 +30,14 @@ def _pl() -> Playlist3D:
 
 
 class CliTests(unittest.TestCase):
-    def test_default_output_path_reflects_mode(self) -> None:
+    def test_default_output_path_reflects_mode_and_bdmv_parent(self) -> None:
         src = Path("/movies/Ralph.iso")
         self.assertEqual(default_output_path(src, "full-ou"), Path("/movies/Ralph.3D-OU-4K.mkv"))
         self.assertEqual(default_output_path(src, "half-ou"), Path("/movies/Ralph.3D-hOU.mkv"))
+        bdmv = Path("/movies/RalphDisc/BDMV")
+        self.assertEqual(
+            default_output_path(bdmv, "full-ou"), Path("/movies/RalphDisc.3D-OU-4K.mkv")
+        )
 
     def test_rejects_out_of_range_cq(self) -> None:
         stderr = io.StringIO()
@@ -41,6 +45,15 @@ class CliTests(unittest.TestCase):
             rc = main(["/movies/Ralph.iso", "--cq", "60"])
         self.assertEqual(rc, 2)
         self.assertIn("0 and 51", stderr.getvalue())
+
+    def test_is_executable_file_requires_exec_bit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "helper"
+            p.write_bytes(b"#!/bin/sh\n")
+            p.chmod(0o644)
+            self.assertFalse(_is_executable_file(p))
+            p.chmod(0o755)
+            self.assertTrue(_is_executable_file(p))
 
     def test_info_prints_playlist_details_without_converting(self) -> None:
         stdout = io.StringIO()

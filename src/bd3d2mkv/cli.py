@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
 from collections.abc import Sequence
@@ -14,15 +15,27 @@ from .pipeline import EncoderChoice, LayoutMode, PipelineError, convert_playlist
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _source_title(source: Path) -> str:
+    if source.suffix.lower() == ".iso":
+        return source.stem
+    if source.name.upper() == "BDMV":
+        return source.parent.name
+    return source.name
+
+
 def default_output_path(source: Path, mode: LayoutMode) -> Path:
     suffix = "3D-OU-4K.mkv" if mode == "full-ou" else "3D-hOU.mkv"
-    stem = source.stem if source.suffix.lower() == ".iso" else source.name
-    return source.parent / f"{stem}.{suffix}"
+    out_dir = source.parent.parent if source.name.upper() == "BDMV" else source.parent
+    return out_dir / f"{_source_title(source)}.{suffix}"
+
+
+def _is_executable_file(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
 
 
 def _resolve_pipe_bin() -> Path | None:
     bundled = _REPO_ROOT / "bin" / "m2ts_mvc_pipe"
-    if bundled.is_file():
+    if _is_executable_file(bundled):
         return bundled
     found = shutil.which("m2ts_mvc_pipe")
     return Path(found) if found else None
@@ -31,9 +44,9 @@ def _resolve_pipe_bin() -> Path | None:
 def _resolve_decoder_bin(override: str | None) -> Path | None:
     if override is not None:
         candidate = Path(override)
-        return candidate if candidate.is_file() else None
+        return candidate if _is_executable_file(candidate) else None
     bundled = _REPO_ROOT / "third_party" / "edge264-mvc" / "edge264mvc_test"
-    if bundled.is_file():
+    if _is_executable_file(bundled):
         return bundled
     found = shutil.which("edge264mvc_test")
     return Path(found) if found else None
@@ -149,7 +162,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         resolved_encoder = detect_encoder(encoder_choice)
         with open_bdmv_source(source) as bdmv_dir:
             playlist = select_playlist(bdmv_dir, args.playlist)
-            title = source.stem if source.suffix.lower() == ".iso" else source.name
+            title = _source_title(source)
             convert_playlist(
                 bdmv_dir=bdmv_dir,
                 playlist=playlist,
