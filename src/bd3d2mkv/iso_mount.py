@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-_LOOP_RE = re.compile(r"\bas\s+(/dev/loop\d+)")
+_LOOP_RE = re.compile(r"\bas\s+(/dev/loop\d+)\.?$")
 _MOUNT_RE = re.compile(r"\bat\s+(.+?)\.?$")
 
 

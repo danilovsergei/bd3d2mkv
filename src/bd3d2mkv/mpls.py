@@ -197,13 +197,14 @@ def _parse_mvc_subpath_clips(data: bytes, ext_pos: int) -> dict[int, str]:
             )
             if sp_len < 6:
                 raise MplsError(f"Invalid SubPath length {sp_len} (must be >= 6)")
-            r = q + 10
+            subpath = _require(sp_data, q + 4, sp_len, "SubPath")
+            r = 6
             if sp_type == 8:
                 for _ in range(num_spi):
                     spi_len = struct.unpack(
-                        ">H", _require(sp_data, r, 2, "SubPlayItem length")
+                        ">H", _require(subpath, r, 2, "SubPlayItem length")
                     )[0]
-                    spi = _require(sp_data, r + 2, spi_len, "SubPlayItem")
+                    spi = _require(subpath, r + 2, spi_len, "SubPlayItem")
                     r += 2 + spi_len
                     if len(spi) < 24:
                         raise MplsError(
@@ -262,6 +263,8 @@ def parse_mpls(data: bytes, name: str) -> Playlist3D:
     )
     if magic != b"MPLS":
         raise MplsError(f"{name}: invalid magic {magic!r} (expected b'MPLS')")
+    if pl_pos == 0:
+        raise MplsError(f"{name}: missing PlayList offset")
 
     app_flags = struct.unpack(">H", _require(data, 56, 2, "AppInfoPlayList flags"))[0]
     mvc_base_view_r = ((app_flags >> 12) & 1) == 1

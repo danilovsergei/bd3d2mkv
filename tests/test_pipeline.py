@@ -732,6 +732,57 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("single-view 2D video", str(ctx.exception))
             self.assertFalse(stale_part.exists())
 
+    def test_convert_playlist_writes_absolute_concat_paths_for_relative_bdmv(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            bdmv = root / "Movie" / "BDMV"
+            (bdmv / "STREAM").mkdir(parents=True)
+            out_file = root / "out" / "movie.mkv"
+            recorded_concat = root / "recorded_concat.txt"
+
+            fake_probe = _write_exec(root / "ffprobe", "print('{\"streams\": []}')\n")
+            fake_pipe = _write_exec(root / "pipe", "import sys\nsys.stdout.buffer.write(b'nal')\n")
+            fake_dec = _write_exec(
+                root / "dec",
+                "import sys\n_ = sys.stdin.buffer.read()\nsys.stdout.buffer.write(b'y4m')\n",
+            )
+            fake_ff = _write_exec(
+                root / "ff",
+                "import pathlib, sys\n"
+                "out = pathlib.Path(sys.argv[-1])\n"
+                "if out.suffix == '.mka':\n"
+                "    idx = sys.argv.index('-i') + 1\n"
+                f"    pathlib.Path({str(recorded_concat)!r}).write_text(pathlib.Path(sys.argv[idx]).read_text())\n"
+                "    out.write_bytes(b'mka')\n"
+                "else:\n"
+                "    _ = sys.stdin.buffer.read()\n"
+                "    out.write_bytes(b'mkv')\n",
+            )
+
+            prev = Path.cwd()
+            os.chdir(root)
+            try:
+                convert_playlist(
+                    bdmv_dir=Path("Movie/BDMV"),
+                    playlist=_sample_playlist(multi=True),
+                    output_path=out_file,
+                    title="Movie",
+                    mode="full-ou",
+                    encoder="libx265",
+                    cq=16,
+                    pipe_bin=fake_pipe,
+                    decoder_bin=fake_dec,
+                    ffmpeg_bin=str(fake_ff),
+                    ffprobe_bin=str(fake_probe),
+                )
+            finally:
+                os.chdir(prev)
+
+            concat_text = recorded_concat.read_text(encoding="utf-8")
+            self.assertIn(f"file '{root}/Movie/BDMV/STREAM/00000.m2ts'", concat_text)
+
 
 if __name__ == "__main__":
     unittest.main()

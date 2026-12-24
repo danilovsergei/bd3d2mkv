@@ -329,6 +329,8 @@ def build_encode_cmd(
 
 def _terminate_procs(procs: list[subprocess.Popen[bytes]]) -> None:
     for proc in procs:
+        if proc.stdout is not None and not proc.stdout.closed:
+            proc.stdout.close()
         if proc.poll() is None:
             proc.terminate()
     for proc in procs:
@@ -366,8 +368,7 @@ def convert_playlist(
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = output_path.parent / f".{output_path.name}.part"
-    if part_path.exists():
-        part_path.unlink()
+    part_path.unlink(missing_ok=True)
 
     with tempfile.TemporaryDirectory(prefix=".bd3d2mkv_work_", dir=output_path.parent) as tmp:
         work_dir = Path(tmp)
@@ -379,7 +380,7 @@ def convert_playlist(
         if len(playlist.play_items) > 1:
             concat_list = work_dir / "clips.ffconcat"
             lines = [
-                f"file '{_escape_concat_path(_resolve_clip_path(stream_dir, item.base_clip))}'"
+                f"file '{_escape_concat_path(Path(os.path.abspath(_resolve_clip_path(stream_dir, item.base_clip))))}'"
                 for item in playlist.play_items
             ]
             concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -503,5 +504,5 @@ def convert_playlist(
             success = True
         finally:
             _terminate_procs(procs)
-            if not success and part_path.exists():
-                part_path.unlink()
+            if not success:
+                part_path.unlink(missing_ok=True)

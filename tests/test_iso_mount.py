@@ -189,6 +189,36 @@ class IsoMountTests(unittest.TestCase):
             self.assertEqual(calls[-2], ["udisksctl", "unmount", "-b", "/dev/loop5"])
             self.assertEqual(calls[-1], ["udisksctl", "loop-delete", "-b", "/dev/loop5"])
 
+    def test_rootless_udisksctl_anchors_loop_device_regex_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            iso = Path(tmp) / "movie.iso"
+            iso.write_bytes(b"iso")
+            mnt_dir = Path(tmp) / "mnt"
+            _make_bdmv(mnt_dir)
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                calls.append(cmd)
+                if cmd[:2] == ["udisksctl", "loop-setup"]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        "Mapped file /tmp/foo as /dev/loop99.iso as /dev/loop7.\n",
+                        "",
+                    )
+                if cmd[:2] == ["udisksctl", "mount"]:
+                    return subprocess.CompletedProcess(cmd, 0, f"Mounted /dev/loop7 at {mnt_dir}\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                mock.patch("bd3d2mkv.iso_mount.os.geteuid", return_value=1000),
+                mock.patch("bd3d2mkv.iso_mount.subprocess.run", side_effect=fake_run),
+            ):
+                with open_bdmv_source(iso) as resolved:
+                    self.assertEqual(resolved, mnt_dir / "BDMV")
+
+            self.assertEqual(calls[1], ["udisksctl", "mount", "-b", "/dev/loop7"])
+
 
 if __name__ == "__main__":
     unittest.main()

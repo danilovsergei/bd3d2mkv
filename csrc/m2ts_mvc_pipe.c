@@ -11,7 +11,7 @@
 
 static void usage(const char *prog) {
     fprintf(stderr,
-            "usage: %s [--max-aus N] <base1.m2ts> <dep1.m2ts> [<base2.m2ts> <dep2.m2ts> ...]\n",
+            "usage: %s [--max-aus N (0=all)] <base1.m2ts> <dep1.m2ts> [<base2.m2ts> <dep2.m2ts> ...]\n",
             prog);
 }
 
