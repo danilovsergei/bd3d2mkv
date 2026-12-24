@@ -1,0 +1,51 @@
+{
+  "prod_regexes": [
+    "^csrc/.*\\.[ch]$",
+    "^src/.*\\.py$",
+    "^bd3d2mkv$",
+    "^Makefile$"
+  ],
+  "test_regexes": [
+    "^tests/.*\\.(py|c)$"
+  ],
+  "ignored_regexes": [
+    "(^|/)__pycache__/",
+    "\\.pyc$",
+    "(^|/)\\.mypy_cache/",
+    "^bin/",
+    "^third_party/"
+  ],
+  "high_risk_path_regexes": [
+    "^\\.github/workflows/"
+  ],
+  "artifact_checks": [
+    {
+      "name": "m2ts_mvc_pipe",
+      "source_match": "^csrc/.*\\.[ch]$",
+      "artifact_path": "bin/m2ts_mvc_pipe",
+      "hint": "Run: make"
+    }
+  ],
+  "suites": [
+    {
+      "name": "c",
+      "match": "^(csrc|tests/c|Makefile)",
+      "command": "make check"
+    },
+    {
+      "name": "python",
+      "match": "^(src|tests|bd3d2mkv)",
+      "command": "PYTHONPATH=src python3 -m unittest discover -s tests -v"
+    },
+    {
+      "name": "typecheck",
+      "match": "^(src|tests)",
+      "command": "mypy --strict src tests"
+    }
+  ],
+  "review_gate": {
+    "enabled": true,
+    "min_prod_files": 2,
+    "min_prod_lines": 30
+  }
+}

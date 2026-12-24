@@ -1,0 +1,9 @@
+bin/
+third_party/
+__pycache__/
+*.pyc
+.mypy_cache/
+*.o
+*.mkv
+*.mka
+*.part
