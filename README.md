@@ -84,7 +84,8 @@ git config core.hooksPath .githooks
 - No network/SSH streaming; mount remote shares locally or run `bd3d2mkv` on a host with direct access.
 - Re-encoding to HEVC at `--cq 16` is lossy (not mathematically lossless). Blu-ray 3D MVC discs cannot be stream-copied into Top-and-Bottom format.
 - `full-ou` (`3840x2160`) needs a Plex client and projector that Direct Play 4K and allow Top-and-Bottom 3D at 2160p input. If yours restricts Top-and-Bottom 3D to 1080p, use `--mode half-ou`.
-- Multi-clip playlists use `in_time`/`out_time` for chapter calculations, while `m2ts_mvc_pipe` and `concat` read each clip in full. Stream mapping reads metadata from `play_items[0]`.
+- Multi-clip playlists use `in_time`/`out_time` for chapter calculations, while `m2ts_mvc_pipe` and `concat` read each clip in full. Stream mapping reads metadata from `play_items[0]` and assumes consistent stream order across PlayItems.
+- Audio and subtitles are extracted into a standalone `.mka` without the video track, so any non-zero initial audio-vs-video PTS offset in the source `.m2ts` is not compensated via `-itsoffset`.
 - Subtitle tracks are copied verbatim without stereoscopic depth-plane offsets, and chapters use generic `Chapter N` titles because Blu-ray MPLS files do not store chapter names.
 - Linux only for ISO mounting (`udisksctl` / `mount -t udf`). Passing an already-mounted `BDMV` directory skips mounting.
 

@@ -135,6 +135,8 @@ def _parse_play_items(data: bytes, pl_pos: int) -> list[_RawPlayItem]:
         pos += 2 + item_len
 
         clip_name = _require(item, 0, 5, "clip name").decode("ascii", errors="ignore")
+        if len(clip_name) != 5 or not clip_name.isalnum():
+            raise MplsError(f"Invalid clip name {clip_name!r} in PlayItem[{idx}]")
         in_time, out_time = struct.unpack(">II", _require(item, 12, 8, "PlayItem times"))
         is_multi_angle = (_require(item, 10, 1, "PlayItem flags")[0] & 0x10) != 0
 
@@ -193,6 +195,8 @@ def _parse_mvc_subpath_clips(data: bytes, ext_pos: int) -> dict[int, str]:
             sp_len, _sp_r1, sp_type, _sp_r2, _sp_flags, num_spi = struct.unpack(
                 ">IBBHBB", _require(sp_data, q, 10, "SubPath header")
             )
+            if sp_len < 6:
+                raise MplsError(f"Invalid SubPath length {sp_len} (must be >= 6)")
             r = q + 10
             if sp_type == 8:
                 for _ in range(num_spi):
@@ -208,6 +212,8 @@ def _parse_mvc_subpath_clips(data: bytes, ext_pos: int) -> dict[int, str]:
                     if (spi[12] & 0x01) != 0:
                         raise MplsError("Multi-clip MVC SubPlayItem entries are not supported")
                     clip_name = spi[0:5].decode("ascii", errors="ignore")
+                    if len(clip_name) != 5 or not clip_name.isalnum():
+                        raise MplsError(f"Invalid MVC clip name {clip_name!r}")
                     sync_item_id = struct.unpack(">H", spi[22:24])[0]
                     clips[sync_item_id] = f"{clip_name}.m2ts"
             q += 4 + sp_len

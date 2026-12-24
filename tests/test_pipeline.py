@@ -681,6 +681,57 @@ class PipelineTests(unittest.TestCase):
             self.assertIn("real root cause", msg)
             self.assertIn("Invalid data found", msg)
 
+    def test_convert_playlist_resolves_uppercase_m2ts_cleans_stale_part_and_hints_2d(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdmv = root / "BDMV"
+            stream_dir = bdmv / "STREAM"
+            stream_dir.mkdir(parents=True)
+            upper_base = stream_dir / "00000.M2TS"
+            upper_dep = stream_dir / "00001.M2TS"
+            upper_base.write_bytes(b"b")
+            upper_dep.write_bytes(b"d")
+            out_file = root / "movie.mkv"
+            stale_part = root / ".movie.mkv.part"
+            stale_part.write_bytes(b"stale")
+            seen_pipe_args = root / "pipe_args.txt"
+
+            fake_probe = _write_exec(root / "ffprobe", "print('{\"streams\": []}')\n")
+            fake_pipe = _write_exec(
+                root / "pipe",
+                f"import pathlib, sys\npathlib.Path({str(seen_pipe_args)!r}).write_text(' '.join(sys.argv[1:]))\n",
+            )
+            fake_dec = _write_exec(root / "dec", "import sys\n_ = sys.stdin.buffer.read()\n")
+            fake_ff = _write_exec(
+                root / "ff",
+                "import pathlib, sys\n"
+                "out = pathlib.Path(sys.argv[-1])\n"
+                "if out.suffix == '.mka':\n"
+                "    out.write_bytes(b'mka')\n"
+                "else:\n"
+                "    sys.stderr.write('Invalid too big or non positive size for width')\n"
+                "    sys.exit(234)\n",
+            )
+
+            with self.assertRaises(PipelineError) as ctx:
+                convert_playlist(
+                    bdmv_dir=bdmv,
+                    playlist=_sample_playlist(),
+                    output_path=out_file,
+                    title="Movie",
+                    mode="full-ou",
+                    encoder="libx265",
+                    cq=16,
+                    pipe_bin=fake_pipe,
+                    decoder_bin=fake_dec,
+                    ffmpeg_bin=str(fake_ff),
+                    ffprobe_bin=str(fake_probe),
+                )
+
+            self.assertEqual(seen_pipe_args.read_text(encoding="utf-8"), f"{upper_base} {upper_dep}")
+            self.assertIn("single-view 2D video", str(ctx.exception))
+            self.assertFalse(stale_part.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -296,6 +296,35 @@ class MplsParserTests(unittest.TestCase):
         self.assertIn("START=0\nEND=45000\ntitle=Chapter 1", meta)
         self.assertIn("START=45000\nEND=90000\ntitle=Chapter 2", meta)
 
+    def test_skips_non_mvc_ext_and_sp_type_and_handles_zero_chapter_marks(self) -> None:
+        item = _build_playitem("00000", 0, 90000, [], [])
+        # Build ExtensionData with a non-MVC entry (2,1) plus sp_type=5 and sp_type=8.
+        sp_other = struct.pack(">BBHBB", 0, 5, 0, 0, 0)
+        mvc_spi_body = b"00001M2TS" + struct.pack(">IBIIHI", 0x00000002, 0, 0, 90000, 0, 0)
+        sp_mvc = struct.pack(">BBHBB", 0, 8, 0, 0, 1) + struct.pack(">H", len(mvc_spi_body)) + mvc_spi_body
+        sp_ext_body = (
+            struct.pack(">I", len(sp_other)) + sp_other
+            + struct.pack(">I", len(sp_mvc)) + sp_mvc
+        )
+        sp_ext = struct.pack(">IH", len(sp_ext_body), 2) + sp_ext_body
+        other_ext = b"\x00\x04\x00\x00"
+        start_addr = 12 + 24
+        entries = (
+            struct.pack(">HHII", 2, 1, start_addr, len(other_ext))
+            + struct.pack(">HHII", 2, 2, start_addr + len(other_ext), len(sp_ext))
+        )
+        raw_ext = (
+            struct.pack(">IIBBBB", start_addr + len(other_ext) + len(sp_ext) - 4, start_addr, 0, 0, 0, 2)
+            + entries
+            + other_ext
+            + sp_ext
+        )
+        raw = _build_mpls(items=[item], marks=[(2, 0, 0)], raw_ext=raw_ext)
+        pl = parse_mpls(raw, "00000.mpls")
+        self.assertEqual(pl.play_items[0].dep_clip, "00001.m2ts")
+        self.assertEqual(len(pl.chapters), 1)
+        self.assertEqual((pl.chapters[0].start_ticks, pl.chapters[0].end_ticks), (0, 90000))
+
 
 if __name__ == "__main__":
     unittest.main()

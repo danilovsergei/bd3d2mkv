@@ -162,6 +162,17 @@ def _escape_concat_path(path: Path) -> str:
     return str(path).replace("'", "'\\''")
 
 
+def _resolve_clip_path(stream_dir: Path, clip_name: str) -> Path:
+    direct = stream_dir / clip_name
+    if direct.is_file() or not stream_dir.is_dir():
+        return direct
+    target_lower = clip_name.lower()
+    for entry in stream_dir.iterdir():
+        if entry.is_file() and entry.name.lower() == target_lower:
+            return entry
+    return direct
+
+
 def build_extract_audio_subs_cmd(
     ffmpeg_bin: str,
     bdmv_dir: Path,
@@ -188,7 +199,7 @@ def build_extract_audio_subs_cmd(
             raise PipelineError("concat_list is required for multi-PlayItem playlists")
         cmd.extend(["-f", "concat", "-safe", "0", "-i", str(concat_list)])
     else:
-        base_m2ts = bdmv_dir / "STREAM" / playlist.play_items[0].base_clip
+        base_m2ts = _resolve_clip_path(bdmv_dir / "STREAM", playlist.play_items[0].base_clip)
         cmd.extend(["-i", str(base_m2ts)])
 
     cmd.extend(["-i", str(ffmeta_path)])
@@ -363,16 +374,17 @@ def convert_playlist(
         ffmeta_path = work_dir / "chapters.ffmeta"
         ffmeta_path.write_text(format_ffmetadata(playlist, title), encoding="utf-8")
 
+        stream_dir = bdmv_dir / "STREAM"
         concat_list: Path | None = None
         if len(playlist.play_items) > 1:
             concat_list = work_dir / "clips.ffconcat"
             lines = [
-                f"file '{_escape_concat_path(bdmv_dir / 'STREAM' / item.base_clip)}'"
+                f"file '{_escape_concat_path(_resolve_clip_path(stream_dir, item.base_clip))}'"
                 for item in playlist.play_items
             ]
             concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        first_m2ts = bdmv_dir / "STREAM" / playlist.play_items[0].base_clip
+        first_m2ts = _resolve_clip_path(stream_dir, playlist.play_items[0].base_clip)
         probed = probe_m2ts_streams(first_m2ts, ffprobe_bin)
         first_item = playlist.play_items[0]
         has_in_mux_meta = any(
@@ -398,8 +410,8 @@ def convert_playlist(
 
         pipe_cmd = [str(pipe_bin)]
         for item in playlist.play_items:
-            pipe_cmd.append(str(bdmv_dir / "STREAM" / item.base_clip))
-            pipe_cmd.append(str(bdmv_dir / "STREAM" / item.dep_clip))
+            pipe_cmd.append(str(_resolve_clip_path(stream_dir, item.base_clip)))
+            pipe_cmd.append(str(_resolve_clip_path(stream_dir, item.dep_clip)))
 
         decode_cmd = [str(decoder_bin), "-", "-O"]
         encode_cmd = build_encode_cmd(
