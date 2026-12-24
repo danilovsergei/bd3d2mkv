@@ -376,7 +376,10 @@ def convert_playlist(
         extract_cmd = build_extract_audio_subs_cmd(
             ffmpeg_bin, bdmv_dir, playlist, concat_list, ffmeta_path, audio_subs_mka, probed
         )
-        extract = subprocess.run(extract_cmd, capture_output=True, text=True, check=False)
+        try:
+            extract = subprocess.run(extract_cmd, capture_output=True, text=True, check=False)
+        except OSError as exc:
+            raise PipelineError(f"Failed to run {ffmpeg_bin}: {exc}") from exc
         if extract.returncode != 0:
             detail = extract.stderr.strip() or f"exit {extract.returncode}"
             raise PipelineError(f"Audio/subtitle extraction failed: {detail}")

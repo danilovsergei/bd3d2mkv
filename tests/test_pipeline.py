@@ -4,7 +4,6 @@ import contextlib
 import io
 import json
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -191,7 +190,9 @@ class PipelineTests(unittest.TestCase):
                 pipe_bin=fake_pipe,
                 decoder_bin=fake_dec,
                 ffmpeg_bin=str(fake_ff),
-                ffprobe_bin=sys.executable,
+                ffprobe_bin=str(
+                    _write_exec(root / "ffprobe", "print('{\"streams\": []}')\n")
+                ),
             )
 
             self.assertTrue(out_file.is_file())
@@ -232,7 +233,9 @@ class PipelineTests(unittest.TestCase):
                     pipe_bin=fake_pipe,
                     decoder_bin=fake_dec,
                     ffmpeg_bin=str(fake_ff),
-                    ffprobe_bin=sys.executable,
+                    ffprobe_bin=str(
+                        _write_exec(root / "ffprobe", "print('{\"streams\": []}')\n")
+                    ),
                 )
 
             self.assertIn("pipe failed detail", str(ctx.exception))
@@ -260,7 +263,9 @@ class PipelineTests(unittest.TestCase):
                     pipe_bin=root / "pipe",
                     decoder_bin=root / "dec",
                     ffmpeg_bin=str(fake_ff),
-                    ffprobe_bin=sys.executable,
+                    ffprobe_bin=str(
+                        _write_exec(root / "ffprobe", "print('{\"streams\": []}')\n")
+                    ),
                 )
             self.assertIn("extract boom", str(ctx.exception))
 
@@ -441,6 +446,89 @@ class PipelineTests(unittest.TestCase):
                 b"\x00\x00\x01\x01\x01\x00\x00\x01\x34\x02\x00\x00\x01\x01\x03\x00\x00\x01\x34\x04",
             )
             self.assertIn(b"aus=2 pts_mismatches=0 length_mismatch=0", proc.stderr)
+
+    def test_build_extract_audio_subs_cmd_requires_concat_list_for_multi_item(self) -> None:
+        with self.assertRaises(PipelineError):
+            build_extract_audio_subs_cmd(
+                "ffmpeg",
+                Path("/disc/BDMV"),
+                _sample_playlist(multi=True),
+                None,
+                Path("/tmp/meta.ffmeta"),
+                Path("/tmp/as.mka"),
+            )
+
+    def test_convert_playlist_terminates_upstream_on_encoder_or_decoder_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdmv = root / "BDMV"
+            (bdmv / "STREAM").mkdir(parents=True)
+            out_file = root / "movie.mkv"
+            fake_probe = _write_exec(root / "ffprobe", "print('{\"streams\": []}')\n")
+            fake_pipe = _write_exec(
+                root / "pipe",
+                "import time\ntime.sleep(30)\n",
+            )
+            fake_dec_ok = _write_exec(root / "dec_ok", "import time\ntime.sleep(30)\n")
+            fake_dec_fail = _write_exec(
+                root / "dec_fail",
+                "import sys\nsys.stderr.write('decoder boom')\nsys.exit(3)\n",
+            )
+            fake_ff_fail = _write_exec(
+                root / "ff_fail",
+                "import pathlib, sys\n"
+                "out = pathlib.Path(sys.argv[-1])\n"
+                "if out.suffix == '.mka':\n"
+                "    out.write_bytes(b'mka')\n"
+                "else:\n"
+                "    out.write_bytes(b'partial')\n"
+                "    sys.stderr.write('encoder boom')\n"
+                "    sys.exit(4)\n",
+            )
+            fake_ff_ok = _write_exec(
+                root / "ff_ok",
+                "import pathlib, sys\n"
+                "out = pathlib.Path(sys.argv[-1])\n"
+                "if out.suffix == '.mka':\n"
+                "    out.write_bytes(b'mka')\n"
+                "else:\n"
+                "    _ = sys.stdin.buffer.read()\n"
+                "    out.write_bytes(b'partial')\n",
+            )
+
+            with self.assertRaises(PipelineError) as enc_ctx:
+                convert_playlist(
+                    bdmv_dir=bdmv,
+                    playlist=_sample_playlist(),
+                    output_path=out_file,
+                    title="Movie",
+                    mode="full-ou",
+                    encoder="libx265",
+                    cq=16,
+                    pipe_bin=fake_pipe,
+                    decoder_bin=fake_dec_ok,
+                    ffmpeg_bin=str(fake_ff_fail),
+                    ffprobe_bin=str(fake_probe),
+                )
+            self.assertIn("encoder boom", str(enc_ctx.exception))
+            self.assertFalse((root / ".movie.mkv.part").exists())
+
+            with self.assertRaises(PipelineError) as dec_ctx:
+                convert_playlist(
+                    bdmv_dir=bdmv,
+                    playlist=_sample_playlist(),
+                    output_path=out_file,
+                    title="Movie",
+                    mode="full-ou",
+                    encoder="libx265",
+                    cq=16,
+                    pipe_bin=fake_pipe,
+                    decoder_bin=fake_dec_fail,
+                    ffmpeg_bin=str(fake_ff_ok),
+                    ffprobe_bin=str(fake_probe),
+                )
+            self.assertIn("decoder boom", str(dec_ctx.exception))
+            self.assertFalse((root / ".movie.mkv.part").exists())
 
 
 if __name__ == "__main__":

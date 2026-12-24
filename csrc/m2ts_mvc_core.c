@@ -25,6 +25,7 @@ uint64_t m2ts_parse_pts(const uint8_t p[5]) {
 
 static int ensure_cap(uint8_t **buf, size_t *cap, size_t needed) {
     if (needed > M2TS_MAX_PES_SIZE) {
+        errno = EFBIG;
         return -1;
     }
     if (needed <= *cap) {
@@ -166,9 +167,6 @@ int m2ts_reader_next_pes(M2tsReader *r, M2tsPes *out) {
         if (pusi) {
             if (r->started && r->len > 0u) {
                 int rc = move_buf_to_pending(r, out);
-                if (rc < 0) {
-                    return -1;
-                }
                 if (append_bytes(&r->buf, &r->len, &r->cap, ts + off, TS_PKT_SIZE - off) != 0) {
                     return -1;
                 }

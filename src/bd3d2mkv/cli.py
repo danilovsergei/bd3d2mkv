@@ -16,7 +16,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _source_title(source: Path) -> str:
-    resolved = source.resolve()
+    resolved = Path(os.path.abspath(source))
     if resolved.suffix.lower() == ".iso":
         return resolved.stem
     if resolved.name.upper() == "BDMV":
@@ -25,7 +25,7 @@ def _source_title(source: Path) -> str:
 
 
 def default_output_path(source: Path, mode: LayoutMode) -> Path:
-    resolved = source.resolve()
+    resolved = Path(os.path.abspath(source))
     suffix = "3D-OU-4K.mkv" if mode == "full-ou" else "3D-hOU.mkv"
     out_dir = resolved.parent.parent if resolved.name.upper() == "BDMV" else resolved.parent
     return out_dir / f"{_source_title(resolved)}.{suffix}"
