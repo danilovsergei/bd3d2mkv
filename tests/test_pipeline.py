@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -279,6 +281,166 @@ class PipelineTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(missing.returncode, 1)
+
+    def test_probe_m2ts_streams_warns_on_ffprobe_failure(self) -> None:
+        stderr = io.StringIO()
+        with (
+            mock.patch("bd3d2mkv.pipeline.subprocess.run", side_effect=FileNotFoundError("no ffprobe")),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(probe_m2ts_streams(Path("/disc/00000.m2ts")), ())
+        self.assertIn("unavailable", stderr.getvalue())
+
+        stderr = io.StringIO()
+        bad = subprocess.CompletedProcess(["ffprobe"], 1, "", "probe error")
+        with (
+            mock.patch("bd3d2mkv.pipeline.subprocess.run", return_value=bad),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(probe_m2ts_streams(Path("/disc/00000.m2ts")), ())
+        self.assertIn("probe error", stderr.getvalue())
+
+        stderr = io.StringIO()
+        bad_json = subprocess.CompletedProcess(["ffprobe"], 0, "{not json", "")
+        with (
+            mock.patch("bd3d2mkv.pipeline.subprocess.run", return_value=bad_json),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(probe_m2ts_streams(Path("/disc/00000.m2ts")), ())
+        self.assertIn("invalid", stderr.getvalue())
+
+    def test_build_extract_audio_subs_cmd_fallback_skips_out_of_mux(self) -> None:
+        cmd = build_extract_audio_subs_cmd(
+            "ffmpeg",
+            Path("/disc/BDMV"),
+            _sample_playlist(multi=False),
+            None,
+            Path("/tmp/meta.ffmeta"),
+            Path("/tmp/as.mka"),
+            (),
+        )
+        pairs = list(zip(cmd, cmd[1:]))
+        self.assertIn(("-metadata:s:a:0", "language=eng"), pairs)
+        self.assertIn(("-metadata:s:a:1", "language=rus"), pairs)
+        self.assertIn(("-metadata:s:s:0", "language=rus"), pairs)
+        self.assertNotIn(("-metadata:s:s:1", "language=fra"), pairs)
+
+    def test_convert_playlist_uses_ffprobe_escapes_concat_and_forwards_pipe_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "movie's disc"
+            bdmv = root / "BDMV"
+            (bdmv / "STREAM").mkdir(parents=True)
+            out_file = root / "movie.mkv"
+            pl = _sample_playlist(multi=True)
+            recorded_concat = root / "recorded_concat.txt"
+
+            fake_probe = _write_exec(
+                root / "ffprobe",
+                "import json\n"
+                "print(json.dumps({'streams': [\n"
+                "  {'index': 1, 'codec_type': 'audio', 'id': '0x1100'},\n"
+                "  {'index': 2, 'codec_type': 'subtitle', 'id': '0x1200'},\n"
+                "]}))\n",
+            )
+            fake_pipe = _write_exec(
+                root / "pipe",
+                "import sys\n"
+                "sys.stderr.write('m2ts_mvc_pipe: warning: PTS mismatch at au=1\\n')\n"
+                "sys.stderr.write('m2ts_mvc_pipe: aus=2 pts_mismatches=1 length_mismatch=0\\n')\n"
+                "sys.stdout.buffer.write(b'nal')\n",
+            )
+            fake_dec = _write_exec(
+                root / "dec",
+                "import sys\n_ = sys.stdin.buffer.read()\nsys.stdout.buffer.write(b'y4m')\n",
+            )
+            fake_ff = _write_exec(
+                root / "ff",
+                "import pathlib, sys\n"
+                "out = pathlib.Path(sys.argv[-1])\n"
+                "if out.suffix == '.mka':\n"
+                "    idx = sys.argv.index('-i') + 1\n"
+                f"    pathlib.Path({str(recorded_concat)!r}).write_text(pathlib.Path(sys.argv[idx]).read_text())\n"
+                "    out.write_bytes(b'mka')\n"
+                "else:\n"
+                "    _ = sys.stdin.buffer.read()\n"
+                "    out.write_bytes(b'mkv')\n",
+            )
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                convert_playlist(
+                    bdmv_dir=bdmv,
+                    playlist=pl,
+                    output_path=out_file,
+                    title="Movie",
+                    mode="full-ou",
+                    encoder="libx265",
+                    cq=16,
+                    pipe_bin=fake_pipe,
+                    decoder_bin=fake_dec,
+                    ffmpeg_bin=str(fake_ff),
+                    ffprobe_bin=str(fake_probe),
+                )
+
+            concat_text = recorded_concat.read_text(encoding="utf-8")
+            self.assertIn("movie'\\''s disc/BDMV/STREAM/00000.m2ts", concat_text)
+            self.assertIn("pts_mismatches=1", stderr.getvalue())
+
+    def test_m2ts_mvc_pipe_cli_multi_pair_and_max_aus(self) -> None:
+        if not _PIPE_BIN.is_file():
+            self.skipTest("bin/m2ts_mvc_pipe not built")
+
+        def make_m2ts_au(pid: int, pts: int, es: bytes) -> bytes:
+            pes = (
+                b"\x00\x00\x01\xE0\x00\x00\x80\x80\x05"
+                + bytes(
+                    [
+                        0x21 | (((pts >> 30) & 0x07) << 1),
+                        (pts >> 22) & 0xFF,
+                        0x01 | (((pts >> 15) & 0x7F) << 1),
+                        (pts >> 7) & 0xFF,
+                        0x01 | ((pts & 0x7F) << 1),
+                    ]
+                )
+                + es
+            )
+            af = 184 - len(pes)
+            pkt = bytearray(192)
+            pkt[4] = 0x47
+            pkt[5] = 0x40 | ((pid >> 8) & 0x1F)
+            pkt[6] = pid & 0xFF
+            pkt[7] = 0x30
+            pkt[8] = af - 1
+            pkt[8 + af : 8 + af + len(pes)] = pes
+            return bytes(pkt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            b1 = root / "b1.m2ts"
+            d1 = root / "d1.m2ts"
+            b2 = root / "b2.m2ts"
+            d2 = root / "d2.m2ts"
+            b1.write_bytes(make_m2ts_au(0x1011, 1000, b"\x00\x00\x01\x01\x01"))
+            d1.write_bytes(make_m2ts_au(0x1012, 1000, b"\x00\x00\x01\x34\x02"))
+            b2.write_bytes(
+                make_m2ts_au(0x1011, 2000, b"\x00\x00\x01\x01\x03")
+                + make_m2ts_au(0x1011, 3000, b"\x00\x00\x01\x01\x05")
+            )
+            d2.write_bytes(
+                make_m2ts_au(0x1012, 2000, b"\x00\x00\x01\x34\x04")
+                + make_m2ts_au(0x1012, 3000, b"\x00\x00\x01\x34\x06")
+            )
+            proc = subprocess.run(
+                [str(_PIPE_BIN), "--max-aus", "2", str(b1), str(d1), str(b2), str(d2)],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(
+                proc.stdout,
+                b"\x00\x00\x01\x01\x01\x00\x00\x01\x34\x02\x00\x00\x01\x01\x03\x00\x00\x01\x34\x04",
+            )
+            self.assertIn(b"aus=2 pts_mismatches=0 length_mismatch=0", proc.stderr)
 
 
 if __name__ == "__main__":

@@ -296,12 +296,21 @@ def find_3d_playlists(bdmv_dir: Path) -> list[Playlist3D]:
     if not playlist_dir.is_dir():
         raise MplsError(f"Missing PLAYLIST directory in {bdmv_dir}")
 
+    try:
+        entries = sorted(playlist_dir.iterdir())
+    except OSError as exc:
+        raise MplsError(f"Failed to list playlists in {playlist_dir}: {exc}") from exc
+
     found: list[Playlist3D] = []
-    for path in sorted(playlist_dir.iterdir()):
+    for path in entries:
         if path.suffix.lower() != ".mpls" or not path.is_file():
             continue
         try:
-            found.append(parse_mpls(path.read_bytes(), path.name))
+            data = path.read_bytes()
+        except OSError as exc:
+            raise MplsError(f"Failed to read playlist {path}: {exc}") from exc
+        try:
+            found.append(parse_mpls(data, path.name))
         except MplsError:
             # Skip non-3D or unsupported playlists when scanning a disc.
             continue
@@ -318,13 +327,21 @@ def select_playlist(bdmv_dir: Path, playlist_name: str | None) -> Playlist3D:
         if not playlist_dir.is_dir():
             raise MplsError(f"Missing PLAYLIST directory in {bdmv_dir}")
         target_lower = normalized.lower()
+        try:
+            entries = list(playlist_dir.iterdir())
+        except OSError as exc:
+            raise MplsError(f"Failed to list playlists in {playlist_dir}: {exc}") from exc
         target = next(
-            (p for p in playlist_dir.iterdir() if p.is_file() and p.name.lower() == target_lower),
+            (p for p in entries if p.is_file() and p.name.lower() == target_lower),
             None,
         )
         if target is None:
             raise MplsError(f"Playlist not found: {playlist_dir / normalized}")
-        return parse_mpls(target.read_bytes(), target.name)
+        try:
+            data = target.read_bytes()
+        except OSError as exc:
+            raise MplsError(f"Failed to read playlist {target}: {exc}") from exc
+        return parse_mpls(data, target.name)
 
     playlists = find_3d_playlists(bdmv_dir)
     if not playlists:

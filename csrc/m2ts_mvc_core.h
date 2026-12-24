@@ -18,7 +18,6 @@ typedef struct {
     uint8_t *pending_buf;
     size_t pending_cap;
     int started;
-    int io_error;
 } M2tsReader;
 
 typedef struct {

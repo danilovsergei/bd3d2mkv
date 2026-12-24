@@ -278,12 +278,51 @@ static void test_pipe_pair_flags_unequal_stream_lengths(void) {
     assert(unlink(dep_path) == 0);
 }
 
+static void test_reader_skips_bad_af_and_swaps_buffers_across_pes(void) {
+    char path[64];
+    make_temp_path(path, "swap");
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+
+    /* Malformed adaptation field length overflowing TS packet should be skipped safely. */
+    uint8_t bad_af[192];
+    memset(bad_af, 0x00, sizeof(bad_af));
+    bad_af[4] = 0x47;
+    bad_af[5] = 0x10;
+    bad_af[6] = 0x11;
+    bad_af[7] = 0x30;
+    bad_af[8] = 200;
+    assert(fwrite(bad_af, 1, sizeof(bad_af), fp) == sizeof(bad_af));
+
+    const uint8_t es0[] = {0, 0, 1, 0x01, 0x10};
+    const uint8_t es1[] = {0, 0, 1, 0x01, 0x20, 0x21};
+    const uint8_t es2[] = {0, 0, 1, 0x01, 0x30, 0x31, 0x32};
+    write_pes_as_m2ts(fp, M2TS_PID_BASE_VIDEO, 100, es0, sizeof(es0), 0);
+    write_pes_as_m2ts(fp, M2TS_PID_BASE_VIDEO, 200, es1, sizeof(es1), 0);
+    write_pes_as_m2ts(fp, M2TS_PID_BASE_VIDEO, 300, es2, sizeof(es2), 0);
+    fclose(fp);
+
+    M2tsReader r;
+    assert(m2ts_reader_open(&r, path, M2TS_PID_BASE_VIDEO) == 0);
+    M2tsPes pes;
+    assert(m2ts_reader_next_pes(&r, &pes) == 1 && pes.pts == 100 && pes.len == sizeof(es0));
+    assert(memcmp(pes.data, es0, sizeof(es0)) == 0);
+    assert(m2ts_reader_next_pes(&r, &pes) == 1 && pes.pts == 200 && pes.len == sizeof(es1));
+    assert(memcmp(pes.data, es1, sizeof(es1)) == 0);
+    assert(m2ts_reader_next_pes(&r, &pes) == 1 && pes.pts == 300 && pes.len == sizeof(es2));
+    assert(memcmp(pes.data, es2, sizeof(es2)) == 0);
+    assert(m2ts_reader_next_pes(&r, &pes) == 0);
+    m2ts_reader_close(&r);
+    assert(unlink(path) == 0);
+}
+
 int main(void) {
     test_parse_pts_33bit();
     test_reader_filters_pid_tei_non_video_and_flushes_eof();
     test_write_dep_nals_strips_aud_eos_and_eob();
     test_pipe_pair_counts_mismatches_strips_eos_and_respects_max_aus();
     test_pipe_pair_flags_unequal_stream_lengths();
+    test_reader_skips_bad_af_and_swaps_buffers_across_pes();
     puts("all C checks passed");
     return 0;
 }

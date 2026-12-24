@@ -16,17 +16,19 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _source_title(source: Path) -> str:
-    if source.suffix.lower() == ".iso":
-        return source.stem
-    if source.name.upper() == "BDMV":
-        return source.parent.name
-    return source.name
+    resolved = source.resolve()
+    if resolved.suffix.lower() == ".iso":
+        return resolved.stem
+    if resolved.name.upper() == "BDMV":
+        return resolved.parent.name
+    return resolved.name
 
 
 def default_output_path(source: Path, mode: LayoutMode) -> Path:
+    resolved = source.resolve()
     suffix = "3D-OU-4K.mkv" if mode == "full-ou" else "3D-hOU.mkv"
-    out_dir = source.parent.parent if source.name.upper() == "BDMV" else source.parent
-    return out_dir / f"{_source_title(source)}.{suffix}"
+    out_dir = resolved.parent.parent if resolved.name.upper() == "BDMV" else resolved.parent
+    return out_dir / f"{_source_title(resolved)}.{suffix}"
 
 
 def _is_executable_file(path: Path) -> bool:
@@ -138,6 +140,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
 
     output_path: Path = args.output if args.output is not None else default_output_path(source, mode)
+    if output_path.is_dir():
+        print(f"Error: output path is a directory: {output_path}", file=sys.stderr)
+        return 1
     if output_path.exists() and not args.overwrite:
         print(
             f"Error: output file already exists: {output_path} (pass --overwrite to replace).",
@@ -174,7 +179,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 pipe_bin=pipe_bin,
                 decoder_bin=decoder_bin,
             )
-    except (SourceError, MplsError, PipelineError) as exc:
+    except (SourceError, MplsError, PipelineError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

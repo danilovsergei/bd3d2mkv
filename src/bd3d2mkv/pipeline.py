@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,13 +89,28 @@ def probe_m2ts_streams(m2ts_path: Path, ffprobe_bin: str = "ffprobe") -> tuple[P
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    except OSError:
+    except OSError as exc:
+        print(
+            f"Warning: {ffprobe_bin} unavailable ({exc}); falling back to positional MPLS stream mapping.",
+            file=sys.stderr,
+        )
         return ()
     if proc.returncode != 0:
+        detail = proc.stderr.strip() or f"exit {proc.returncode}"
+        print(
+            f"Warning: {ffprobe_bin} failed on {m2ts_path.name} ({detail}); "
+            "falling back to positional MPLS stream mapping.",
+            file=sys.stderr,
+        )
         return ()
     try:
         payload = json.loads(proc.stdout)
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
+        print(
+            f"Warning: invalid {ffprobe_bin} JSON for {m2ts_path.name} ({exc}); "
+            "falling back to positional MPLS stream mapping.",
+            file=sys.stderr,
+        )
         return ()
     raw_streams = payload.get("streams")
     if not isinstance(raw_streams, list):
@@ -417,7 +433,11 @@ def convert_playlist(
                     decode_proc.stdout.close()
 
                 enc_rc = encode_proc.wait()
+                if enc_rc != 0:
+                    _terminate_procs([decode_proc, pipe_proc])
                 dec_rc = decode_proc.wait()
+                if dec_rc != 0:
+                    _terminate_procs([pipe_proc])
                 pipe_rc = pipe_proc.wait()
 
             if pipe_rc != 0 or dec_rc != 0 or enc_rc != 0:
@@ -429,6 +449,15 @@ def convert_playlist(
                 if enc_rc != 0:
                     details.append(f"ffmpeg ({enc_rc}): {_read_log_tail(encode_log)}")
                 raise PipelineError("Conversion failed: " + " | ".join(details))
+
+            pipe_notes = _read_log_tail(pipe_log)
+            if pipe_notes:
+                for line in pipe_notes.splitlines():
+                    if "warning:" in line or (
+                        "pts_mismatches=" in line
+                        and ("pts_mismatches=0" not in line or "length_mismatch=1" in line)
+                    ):
+                        print(f"Warning: {line}", file=sys.stderr)
 
             os.replace(part_path, output_path)
             success = True

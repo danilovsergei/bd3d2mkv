@@ -28,14 +28,15 @@ check: $(PIPE_BIN) $(CHECK_BIN)
 	./$(CHECK_BIN)
 
 decoder:
-	@if [ ! -d "$(EDGE264_DIR)/.git" ]; then \
+	@set -e; \
+	if [ ! -d "$(EDGE264_DIR)/.git" ]; then \
 		mkdir -p third_party; \
 		git clone "$(EDGE264_REPO)" "$(EDGE264_DIR)"; \
-	fi
-	@rebuild=0; \
+	fi; \
+	rebuild=0; \
 	if [ "$$(git -C "$(EDGE264_DIR)" rev-parse HEAD)" != "$(EDGE264_COMMIT)" ]; then \
-		git -C "$(EDGE264_DIR)" fetch --depth 1 origin "$(EDGE264_COMMIT)"; \
-		git -C "$(EDGE264_DIR)" checkout --detach "$(EDGE264_COMMIT)"; \
+		git -C "$(EDGE264_DIR)" fetch --depth 1 origin "$(EDGE264_COMMIT)" && \
+		git -C "$(EDGE264_DIR)" checkout --detach "$(EDGE264_COMMIT)" && \
 		rebuild=1; \
 	fi; \
 	if [ "$$rebuild" = "1" ] || [ ! -x "$(EDGE264_BIN)" ]; then \

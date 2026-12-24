@@ -38,9 +38,6 @@ static int ensure_cap(uint8_t **buf, size_t *cap, size_t needed) {
         }
         ncap *= 2u;
     }
-    if (ncap < needed) {
-        ncap = needed;
-    }
     uint8_t *nb = realloc(*buf, ncap);
     if (!nb) {
         return -1;
@@ -87,11 +84,12 @@ static int unpack_pes(const uint8_t *pes, size_t plen, M2tsPes *out) {
 }
 
 static int move_buf_to_pending(M2tsReader *r, M2tsPes *out) {
-    if (ensure_cap(&r->pending_buf, &r->pending_cap, r->len) != 0) {
-        r->io_error = 1;
-        return -1;
-    }
-    memcpy(r->pending_buf, r->buf, r->len);
+    uint8_t *tmp_buf = r->pending_buf;
+    size_t tmp_cap = r->pending_cap;
+    r->pending_buf = r->buf;
+    r->pending_cap = r->cap;
+    r->buf = tmp_buf;
+    r->cap = tmp_cap;
     size_t plen = r->len;
     r->len = 0;
     return unpack_pes(r->pending_buf, plen, out);
@@ -133,7 +131,6 @@ int m2ts_reader_next_pes(M2tsReader *r, M2tsPes *out) {
         size_t got = fread(pkt, 1, M2TS_PKT_SIZE, r->fp);
         if (got != M2TS_PKT_SIZE) {
             if (ferror(r->fp)) {
-                r->io_error = 1;
                 return -1;
             }
             if (r->started && r->len > 0u) {
@@ -173,7 +170,6 @@ int m2ts_reader_next_pes(M2tsReader *r, M2tsPes *out) {
                     return -1;
                 }
                 if (append_bytes(&r->buf, &r->len, &r->cap, ts + off, TS_PKT_SIZE - off) != 0) {
-                    r->io_error = 1;
                     return -1;
                 }
                 if (rc == 1) {
@@ -186,7 +182,6 @@ int m2ts_reader_next_pes(M2tsReader *r, M2tsPes *out) {
         }
         if (r->started) {
             if (append_bytes(&r->buf, &r->len, &r->cap, ts + off, TS_PKT_SIZE - off) != 0) {
-                r->io_error = 1;
                 return -1;
             }
         }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -94,6 +95,76 @@ class CliTests(unittest.TestCase):
                 rc = main(["/movies/Ralph.iso", "-o", str(out_file)])
         self.assertEqual(rc, 1)
         self.assertIn("make", stderr.getvalue())
+
+    def test_default_output_path_resolves_relative_bdmv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            disc = Path(tmp).resolve() / "RalphDisc"
+            (disc / "BDMV").mkdir(parents=True)
+            prev = Path.cwd()
+            os.chdir(disc)
+            try:
+                got = default_output_path(Path("BDMV"), "full-ou")
+            finally:
+                os.chdir(prev)
+            self.assertEqual(got, disc.parent / "RalphDisc.3D-OU-4K.mkv")
+
+    def test_rejects_directory_output_even_with_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = main(["/movies/Ralph.iso", "-o", tmp, "--overwrite"])
+            self.assertEqual(rc, 1)
+            self.assertIn("directory", stderr.getvalue())
+
+    def test_reports_missing_decoder_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "out.mkv"
+            stderr = io.StringIO()
+            with (
+                mock.patch("bd3d2mkv.cli._resolve_pipe_bin", return_value=Path("/bin/pipe")),
+                mock.patch("bd3d2mkv.cli._resolve_decoder_bin", return_value=None),
+                contextlib.redirect_stderr(stderr),
+            ):
+                rc = main(["/movies/Ralph.iso", "-o", str(out_file)])
+            self.assertEqual(rc, 1)
+            self.assertIn("make decoder", stderr.getvalue())
+
+    def test_overwrite_flag_allows_replacing_existing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "out.mkv"
+            out_file.write_bytes(b"existing")
+            stdout = io.StringIO()
+            with (
+                mock.patch("bd3d2mkv.cli._resolve_pipe_bin", return_value=Path("/bin/pipe")),
+                mock.patch("bd3d2mkv.cli._resolve_decoder_bin", return_value=Path("/bin/dec")),
+                mock.patch("bd3d2mkv.cli.detect_encoder", return_value="libx265"),
+                mock.patch("bd3d2mkv.cli.open_bdmv_source") as fake_open,
+                mock.patch("bd3d2mkv.cli.select_playlist", return_value=_pl()),
+                mock.patch("bd3d2mkv.cli.convert_playlist") as fake_convert,
+                contextlib.redirect_stdout(stdout),
+            ):
+                fake_open.return_value.__enter__.return_value = Path("/disc/BDMV")
+                rc = main(["/movies/Ralph.iso", "-o", str(out_file), "--overwrite"])
+            self.assertEqual(rc, 0)
+            fake_convert.assert_called_once()
+
+    def test_catches_oserror_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "out.mkv"
+            stderr = io.StringIO()
+            with (
+                mock.patch("bd3d2mkv.cli._resolve_pipe_bin", return_value=Path("/bin/pipe")),
+                mock.patch("bd3d2mkv.cli._resolve_decoder_bin", return_value=Path("/bin/dec")),
+                mock.patch("bd3d2mkv.cli.detect_encoder", return_value="libx265"),
+                mock.patch("bd3d2mkv.cli.open_bdmv_source") as fake_open,
+                mock.patch("bd3d2mkv.cli.select_playlist", return_value=_pl()),
+                mock.patch("bd3d2mkv.cli.convert_playlist", side_effect=OSError("disk full")),
+                contextlib.redirect_stderr(stderr),
+            ):
+                fake_open.return_value.__enter__.return_value = Path("/disc/BDMV")
+                rc = main(["/movies/Ralph.iso", "-o", str(out_file)])
+            self.assertEqual(rc, 1)
+            self.assertIn("disk full", stderr.getvalue())
 
 
 if __name__ == "__main__":
