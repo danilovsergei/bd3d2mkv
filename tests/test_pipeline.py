@@ -574,6 +574,68 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(out_file.is_file())
             self.assertTrue(seen_second_input.read_text(encoding="utf-8").endswith("chapters.ffmeta"))
 
+    def test_filtergraph_executes_in_ffmpeg_and_rejects_single_view(self) -> None:
+        import shutil
+
+        if shutil.which("ffmpeg") is None:
+            self.skipTest("ffmpeg not installed")
+
+        for mode in ("full-ou", "half-ou"):
+            for right_base in (False, True):
+                fg = build_filtergraph(mode, right_base, "libx265")
+                ok = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=c=black:s=3840x1080:d=0.1:r=24",
+                        "-filter_complex",
+                        fg,
+                        "-map",
+                        "[v]",
+                        "-frames:v",
+                        "1",
+                        "-f",
+                        "null",
+                        "-",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(ok.returncode, 0, msg=ok.stderr)
+
+        fg = build_filtergraph("full-ou", False, "libx265")
+        bad = subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=1920x1080:d=0.1:r=24",
+                "-filter_complex",
+                fg,
+                "-map",
+                "[v]",
+                "-frames:v",
+                "1",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

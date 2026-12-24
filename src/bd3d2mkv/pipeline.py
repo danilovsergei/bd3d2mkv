@@ -147,7 +147,8 @@ def build_filtergraph(
     else:
         eye_w, eye_h = 1920, 540
     out_fmt = "p010le" if encoder == "hevc_nvenc" else "yuv420p10le"
-    # Guard against single-view Y4M (16:9) from edge264mvc_test -O when frame 0 lacks MVC.
+    # Intentionally returns invalid width (-1) when iw <= 2*ih so ffmpeg fails
+    # fast instead of slicing a single-view 2D frame (16:9) from edge264mvc_test -O.
     crop_w = "'if(gt(iw,2*ih),iw/2,-1)'"
     return (
         f"[0:v]format=yuv420p,split[l][r];"
@@ -357,7 +358,7 @@ def convert_playlist(
     if part_path.exists():
         part_path.unlink()
 
-    with tempfile.TemporaryDirectory(prefix="bd3d2mkv_work_") as tmp:
+    with tempfile.TemporaryDirectory(prefix=".bd3d2mkv_work_", dir=output_path.parent) as tmp:
         work_dir = Path(tmp)
         ffmeta_path = work_dir / "chapters.ffmeta"
         ffmeta_path.write_text(format_ffmetadata(playlist, title), encoding="utf-8")
@@ -446,22 +447,31 @@ def convert_playlist(
                 if decode_proc.stdout is not None:
                     decode_proc.stdout.close()
 
+                terminated: set[str] = set()
                 enc_rc = encode_proc.wait()
                 if enc_rc != 0:
+                    terminated.update(("decode", "pipe"))
                     _terminate_procs([decode_proc, pipe_proc])
                 dec_rc = decode_proc.wait()
-                if dec_rc != 0:
+                if dec_rc != 0 and "decode" not in terminated:
+                    terminated.add("pipe")
                     _terminate_procs([pipe_proc])
                 pipe_rc = pipe_proc.wait()
 
             if pipe_rc != 0 or dec_rc != 0 or enc_rc != 0:
                 details = []
-                if pipe_rc != 0:
+                if pipe_rc != 0 and "pipe" not in terminated:
                     details.append(f"m2ts_mvc_pipe ({pipe_rc}): {_read_log_tail(pipe_log)}")
-                if dec_rc != 0:
+                if dec_rc != 0 and "decode" not in terminated:
                     details.append(f"edge264mvc_test ({dec_rc}): {_read_log_tail(decode_log)}")
                 if enc_rc != 0:
-                    details.append(f"ffmpeg ({enc_rc}): {_read_log_tail(encode_log)}")
+                    enc_tail = _read_log_tail(encode_log)
+                    if "Invalid too big or non positive size for width" in enc_tail:
+                        enc_tail += (
+                            "\nHint: decoder likely emitted single-view 2D video "
+                            "(missing MVC dependent eye) instead of side-by-side 3D."
+                        )
+                    details.append(f"ffmpeg ({enc_rc}): {enc_tail}")
                 raise PipelineError("Conversion failed: " + " | ".join(details))
 
             pipe_notes = _read_log_tail(pipe_log)

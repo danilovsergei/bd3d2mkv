@@ -258,16 +258,22 @@ int mvc_pipe_pair(const char *base_path,
         errno = 0;
         int hb = m2ts_reader_next_pes(&base, &b_pes);
         int b_err = errno;
+        if (hb < 0) {
+            fprintf(stderr,
+                    "m2ts_mvc_pipe: read error in base '%s': %s\n",
+                    base_path,
+                    b_err ? strerror(b_err) : "I/O or PES size error");
+            rc = -1;
+            break;
+        }
         errno = 0;
         int hd = m2ts_reader_next_pes(&dep, &d_pes);
         int d_err = errno;
-        if (hb < 0 || hd < 0) {
-            int err = (hb < 0) ? b_err : d_err;
+        if (hd < 0) {
             fprintf(stderr,
-                    "m2ts_mvc_pipe: read error in pair '%s' / '%s': %s\n",
-                    base_path,
+                    "m2ts_mvc_pipe: read error in dependent '%s': %s\n",
                     dep_path,
-                    err ? strerror(err) : "I/O or PES size error");
+                    d_err ? strerror(d_err) : "I/O or PES size error");
             rc = -1;
             break;
         }

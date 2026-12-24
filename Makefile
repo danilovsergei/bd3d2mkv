@@ -38,7 +38,7 @@ decoder:
 	@set -e; \
 	if [ ! -d "$(EDGE264_DIR)/.git" ]; then \
 		mkdir -p third_party; \
-		git clone "$(EDGE264_REPO)" "$(EDGE264_DIR)"; \
+		git clone --no-checkout "$(EDGE264_REPO)" "$(EDGE264_DIR)"; \
 	fi; \
 	rebuild=0; \
 	if [ "$$(git -C "$(EDGE264_DIR)" rev-parse HEAD)" != "$(EDGE264_COMMIT)" ]; then \
