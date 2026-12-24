@@ -166,6 +166,18 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("disk full", stderr.getvalue())
 
+    def test_reports_explicit_error_for_invalid_decoder_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "out.mkv"
+            stderr = io.StringIO()
+            with (
+                mock.patch("bd3d2mkv.cli._resolve_pipe_bin", return_value=Path("/bin/pipe")),
+                contextlib.redirect_stderr(stderr),
+            ):
+                rc = main(["/movies/Ralph.iso", "-o", str(out_file), "--decoder", "/no/such/dec"])
+            self.assertEqual(rc, 1)
+            self.assertIn("--decoder path is not an executable file", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

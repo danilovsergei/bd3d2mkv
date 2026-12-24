@@ -71,6 +71,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "m2ts_mvc_pipe: flush failed: %s\n", strerror(errno));
         rc = 1;
     }
+    if (fclose(stdout) != 0) {
+        fprintf(stderr, "m2ts_mvc_pipe: close stdout failed: %s\n", strerror(errno));
+        rc = 1;
+    }
     free(out_buf);
 
     fprintf(stderr,

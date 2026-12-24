@@ -157,10 +157,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     decoder_bin = _resolve_decoder_bin(args.decoder)
     if decoder_bin is None:
-        print(
-            "Error: edge264mvc_test not found. Build it with: make decoder (or pass --decoder).",
-            file=sys.stderr,
-        )
+        if args.decoder is not None:
+            print(
+                f"Error: --decoder path is not an executable file: {args.decoder}",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "Error: edge264mvc_test not found. Build it with: make decoder (or pass --decoder).",
+                file=sys.stderr,
+            )
         return 1
 
     try:

@@ -4,6 +4,7 @@ ASAN_FLAGS := -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic -fsanitize=addres
 
 BIN_DIR := bin
 PIPE_BIN := $(BIN_DIR)/m2ts_mvc_pipe
+PIPE_ASAN_BIN := $(BIN_DIR)/m2ts_mvc_pipe_asan
 CHECK_BIN := $(BIN_DIR)/c_checks
 
 EDGE264_DIR := third_party/edge264-mvc
@@ -21,11 +22,17 @@ $(BIN_DIR):
 $(PIPE_BIN): csrc/m2ts_mvc_core.c csrc/m2ts_mvc_core.h csrc/m2ts_mvc_pipe.c | $(BIN_DIR)
 	$(CC) $(CFLAGS) -Icsrc -o $(PIPE_BIN) csrc/m2ts_mvc_core.c csrc/m2ts_mvc_pipe.c
 
+$(PIPE_ASAN_BIN): csrc/m2ts_mvc_core.c csrc/m2ts_mvc_core.h csrc/m2ts_mvc_pipe.c | $(BIN_DIR)
+	$(CC) $(ASAN_FLAGS) -Icsrc -o $(PIPE_ASAN_BIN) csrc/m2ts_mvc_core.c csrc/m2ts_mvc_pipe.c
+
 $(CHECK_BIN): csrc/m2ts_mvc_core.c csrc/m2ts_mvc_core.h tests/c/test_m2ts_mvc_pipe.c | $(BIN_DIR)
 	$(CC) $(ASAN_FLAGS) -Icsrc -o $(CHECK_BIN) csrc/m2ts_mvc_core.c tests/c/test_m2ts_mvc_pipe.c
 
-check: $(PIPE_BIN) $(CHECK_BIN)
+check: $(PIPE_BIN) $(PIPE_ASAN_BIN) $(CHECK_BIN)
 	./$(CHECK_BIN)
+	@set -e; \
+	./$(PIPE_ASAN_BIN) only_one.m2ts >/dev/null 2>&1 && exit 1 || test $$? -eq 2; \
+	./$(PIPE_ASAN_BIN) /nonexistent/base.m2ts /nonexistent/dep.m2ts >/dev/null 2>&1 && exit 1 || test $$? -eq 1
 
 decoder:
 	@set -e; \
@@ -44,7 +51,7 @@ decoder:
 	fi
 
 clean:
-	@for p in $(PIPE_BIN) $(CHECK_BIN); do \
+	@for p in $(PIPE_BIN) $(PIPE_ASAN_BIN) $(CHECK_BIN); do \
 		if [ -e "$$p" ]; then rm "$$p"; fi; \
 	done
 	@if [ -d "$(BIN_DIR)" ]; then rmdir "$(BIN_DIR)" 2>/dev/null || true; fi

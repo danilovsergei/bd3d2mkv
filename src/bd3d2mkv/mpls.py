@@ -215,6 +215,8 @@ def _parse_mvc_subpath_clips(data: bytes, ext_pos: int) -> dict[int, str]:
 
 
 def _parse_chapters(data: bytes, mark_pos: int, play_items: list[PlayItem]) -> tuple[Chapter, ...]:
+    if mark_pos == 0:
+        return ()
     _mlen, num_marks = struct.unpack(">IH", _require(data, mark_pos, 6, "PlayListMark header"))
     offsets: list[int] = []
     acc = 0

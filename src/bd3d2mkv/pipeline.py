@@ -147,10 +147,12 @@ def build_filtergraph(
     else:
         eye_w, eye_h = 1920, 540
     out_fmt = "p010le" if encoder == "hevc_nvenc" else "yuv420p10le"
+    # Guard against single-view Y4M (16:9) from edge264mvc_test -O when frame 0 lacks MVC.
+    crop_w = "'if(gt(iw,2*ih),iw/2,-1)'"
     return (
         f"[0:v]format=yuv420p,split[l][r];"
-        f"[l]crop=iw/2:ih:{left_x}:0,scale={eye_w}:{eye_h}:flags=lanczos[t];"
-        f"[r]crop=iw/2:ih:{right_x}:0,scale={eye_w}:{eye_h}:flags=lanczos[b];"
+        f"[l]crop={crop_w}:ih:{left_x}:0,scale={eye_w}:{eye_h}:flags=lanczos[t];"
+        f"[r]crop={crop_w}:ih:{right_x}:0,scale={eye_w}:{eye_h}:flags=lanczos[b];"
         f"[t][b]vstack=inputs=2,setsar=1,format={out_fmt}[v]"
     )
 
@@ -371,18 +373,27 @@ def convert_playlist(
 
         first_m2ts = bdmv_dir / "STREAM" / playlist.play_items[0].base_clip
         probed = probe_m2ts_streams(first_m2ts, ffprobe_bin)
-
-        audio_subs_mka = work_dir / "audio_subs.mka"
-        extract_cmd = build_extract_audio_subs_cmd(
-            ffmpeg_bin, bdmv_dir, playlist, concat_list, ffmeta_path, audio_subs_mka, probed
+        first_item = playlist.play_items[0]
+        has_in_mux_meta = any(
+            s.stream_type == 1
+            for s in (*first_item.audio_streams, *first_item.subtitle_streams)
         )
-        try:
-            extract = subprocess.run(extract_cmd, capture_output=True, text=True, check=False)
-        except OSError as exc:
-            raise PipelineError(f"Failed to run {ffmpeg_bin}: {exc}") from exc
-        if extract.returncode != 0:
-            detail = extract.stderr.strip() or f"exit {extract.returncode}"
-            raise PipelineError(f"Audio/subtitle extraction failed: {detail}")
+
+        if probed or has_in_mux_meta:
+            audio_subs_input = work_dir / "audio_subs.mka"
+            extract_cmd = build_extract_audio_subs_cmd(
+                ffmpeg_bin, bdmv_dir, playlist, concat_list, ffmeta_path, audio_subs_input, probed
+            )
+            try:
+                extract = subprocess.run(extract_cmd, capture_output=True, text=True, check=False)
+            except OSError as exc:
+                raise PipelineError(f"Failed to run {ffmpeg_bin}: {exc}") from exc
+            if extract.returncode != 0:
+                detail = extract.stderr.strip() or f"exit {extract.returncode}"
+                raise PipelineError(f"Audio/subtitle extraction failed: {detail}")
+        else:
+            # Video-only clip: skip .mka muxing (Matroska rejects zero-stream files).
+            audio_subs_input = ffmeta_path
 
         pipe_cmd = [str(pipe_bin)]
         for item in playlist.play_items:
@@ -392,7 +403,7 @@ def convert_playlist(
         decode_cmd = [str(decoder_bin), "-", "-O"]
         encode_cmd = build_encode_cmd(
             ffmpeg_bin,
-            audio_subs_mka,
+            audio_subs_input,
             part_path,
             mode,
             playlist.mvc_base_view_r,

@@ -53,13 +53,13 @@ def _write_exec(path: Path, body: str) -> Path:
 class PipelineTests(unittest.TestCase):
     def test_build_filtergraph_uses_relative_crop_and_eye_order(self) -> None:
         full_l = build_filtergraph("full-ou", False, "hevc_nvenc")
-        self.assertIn("crop=iw/2:ih:0:0,scale=3840:1080:flags=lanczos[t]", full_l)
-        self.assertIn("crop=iw/2:ih:iw/2:0,scale=3840:1080:flags=lanczos[b]", full_l)
+        self.assertIn("crop='if(gt(iw,2*ih),iw/2,-1)':ih:0:0,scale=3840:1080:flags=lanczos[t]", full_l)
+        self.assertIn("crop='if(gt(iw,2*ih),iw/2,-1)':ih:iw/2:0,scale=3840:1080:flags=lanczos[b]", full_l)
         self.assertTrue(full_l.endswith("vstack=inputs=2,setsar=1,format=p010le[v]"))
 
         half_r = build_filtergraph("half-ou", True, "libx265")
-        self.assertIn("crop=iw/2:ih:iw/2:0,scale=1920:540:flags=lanczos[t]", half_r)
-        self.assertIn("crop=iw/2:ih:0:0,scale=1920:540:flags=lanczos[b]", half_r)
+        self.assertIn("crop='if(gt(iw,2*ih),iw/2,-1)':ih:iw/2:0,scale=1920:540:flags=lanczos[t]", half_r)
+        self.assertIn("crop='if(gt(iw,2*ih),iw/2,-1)':ih:0:0,scale=1920:540:flags=lanczos[b]", half_r)
         self.assertTrue(half_r.endswith("vstack=inputs=2,setsar=1,format=yuv420p10le[v]"))
 
     def test_detect_encoder_auto_falls_back_to_libx265(self) -> None:
@@ -529,6 +529,50 @@ class PipelineTests(unittest.TestCase):
                 )
             self.assertIn("decoder boom", str(dec_ctx.exception))
             self.assertFalse((root / ".movie.mkv.part").exists())
+
+    def test_convert_playlist_skips_mka_extraction_for_video_only_clip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdmv = root / "BDMV"
+            (bdmv / "STREAM").mkdir(parents=True)
+            out_file = root / "demo.mkv"
+            video_only = Playlist3D(
+                name="00000.mpls",
+                mvc_base_view_r=False,
+                play_items=(PlayItem("00000.m2ts", "00001.m2ts", 0, 90000, (), ()),),
+                chapters=(Chapter(1, 0, 90000),),
+            )
+            seen_second_input = root / "second_input.txt"
+            fake_probe = _write_exec(root / "ffprobe", "print('{\"streams\": []}')\n")
+            fake_pipe = _write_exec(root / "pipe", "import sys\nsys.stdout.buffer.write(b'nal')\n")
+            fake_dec = _write_exec(
+                root / "dec",
+                "import sys\n_ = sys.stdin.buffer.read()\nsys.stdout.buffer.write(b'y4m')\n",
+            )
+            fake_ff = _write_exec(
+                root / "ff",
+                "import pathlib, sys\n"
+                "idx = sys.argv.index('-i', sys.argv.index('-i') + 1) + 1\n"
+                f"pathlib.Path({str(seen_second_input)!r}).write_text(sys.argv[idx])\n"
+                "_ = sys.stdin.buffer.read()\n"
+                "pathlib.Path(sys.argv[-1]).write_bytes(b'mkv')\n",
+            )
+
+            convert_playlist(
+                bdmv_dir=bdmv,
+                playlist=video_only,
+                output_path=out_file,
+                title="Demo",
+                mode="full-ou",
+                encoder="libx265",
+                cq=16,
+                pipe_bin=fake_pipe,
+                decoder_bin=fake_dec,
+                ffmpeg_bin=str(fake_ff),
+                ffprobe_bin=str(fake_probe),
+            )
+            self.assertTrue(out_file.is_file())
+            self.assertTrue(seen_second_input.read_text(encoding="utf-8").endswith("chapters.ffmeta"))
 
 
 if __name__ == "__main__":
