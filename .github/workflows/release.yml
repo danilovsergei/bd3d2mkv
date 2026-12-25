@@ -101,10 +101,13 @@ jobs:
           make -C third_party/edge264-mvc CFLAGS="-march=x86-64" VARIANTS=x86-64-v2,x86-64-v3,x86-64-v4
 
       - name: Package self-contained Linux x64 tarball
+        env:
+          BUILD_NAME: ${{ needs.resolve-tag.outputs.build_name }}
         run: |
           STAGE="$RUNNER_TEMP/pkg/bd3d2mkv"
           mkdir -p "$STAGE/bin" "$STAGE/src/bd3d2mkv" "$STAGE/third_party/edge264-mvc"
           cp bd3d2mkv LICENSE README.md "$STAGE/"
+          printf '%s\n' "$BUILD_NAME" > "$STAGE/VERSION"
           cp bin/m2ts_mvc_pipe "$STAGE/bin/"
           cp src/bd3d2mkv/*.py "$STAGE/src/bd3d2mkv/"
           cp third_party/edge264-mvc/edge264mvc_test third_party/edge264-mvc/libedge264mvc.so.2 "$STAGE/third_party/edge264-mvc/"
@@ -114,11 +117,15 @@ jobs:
           tar -C "$RUNNER_TEMP/pkg" -czf bd3d2mkv-linux-x64.tar.gz bd3d2mkv
 
       - name: Smoke-test unpacked tarball
+        env:
+          BUILD_NAME: ${{ needs.resolve-tag.outputs.build_name }}
         run: |
           SMOKE="$RUNNER_TEMP/smoke"
           mkdir -p "$SMOKE"
           tar -C "$SMOKE" -xzf bd3d2mkv-linux-x64.tar.gz
-          "$SMOKE/bd3d2mkv/bd3d2mkv" --version
+          ACTUAL_VER="$("$SMOKE/bd3d2mkv/bd3d2mkv" --version)"
+          echo "$ACTUAL_VER"
+          test "$ACTUAL_VER" = "bd3d2mkv $BUILD_NAME"
           "$SMOKE/bd3d2mkv/third_party/edge264-mvc/edge264mvc_test" --help >/dev/null
           "$SMOKE/bd3d2mkv/bin/m2ts_mvc_pipe" only_one.m2ts >/dev/null 2>&1 && exit 1 || test $? -eq 2
 

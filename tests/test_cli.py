@@ -3,11 +3,13 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from bd3d2mkv import resolve_version
 from bd3d2mkv.cli import _is_executable_file, default_output_path, main
 from bd3d2mkv.mpls import Chapter, PlayItem, Playlist3D, StreamInfo
 
@@ -177,6 +179,38 @@ class CliTests(unittest.TestCase):
                 rc = main(["/movies/Ralph.iso", "-o", str(out_file), "--decoder", "/no/such/dec"])
             self.assertEqual(rc, 1)
             self.assertIn("--decoder path is not an executable file", stderr.getvalue())
+
+
+class VersionTests(unittest.TestCase):
+    def test_reads_version_file_and_strips_leading_v(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "VERSION").write_text("v1.2.3\n", encoding="utf-8")
+            self.assertEqual(resolve_version(Path(tmp)), "1.2.3")
+
+    def test_falls_back_to_git_describe_when_git_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".git").mkdir()
+            fake = subprocess.CompletedProcess(
+                args=["git"], returncode=0, stdout="v1.1.0-2-gabcdef0\n", stderr=""
+            )
+            with mock.patch("bd3d2mkv.subprocess.run", return_value=fake) as run_mock:
+                got = resolve_version(Path(tmp))
+            self.assertEqual(got, "1.1.0-2-gabcdef0")
+            run_mock.assert_called_once()
+
+    def test_returns_dev_without_version_file_or_git(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("bd3d2mkv.subprocess.run") as run_mock:
+                got = resolve_version(Path(tmp))
+            self.assertEqual(got, "dev")
+            run_mock.assert_not_called()
+
+    def test_returns_dev_when_git_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".git").mkdir()
+            with mock.patch("bd3d2mkv.subprocess.run", side_effect=OSError("no git")):
+                got = resolve_version(Path(tmp))
+            self.assertEqual(got, "dev")
 
 
 if __name__ == "__main__":
