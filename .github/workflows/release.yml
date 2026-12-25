@@ -1,0 +1,167 @@
+name: Build & Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0). Leave empty when dispatching from an existing git tag."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-tag:
+    name: Resolve Release Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      build_name: ${{ steps.resolve.outputs.build_name }}
+      cliff_args: ${{ steps.resolve.outputs.cliff_args }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate and resolve tag
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo "")"
+          fi
+
+          if [ -z "$TAG" ]; then
+            echo "::error::No release tag found. Provide the 'tag' input (e.g. v1.0.0) or dispatch from a git tag."
+            exit 1
+          fi
+
+          case "$TAG" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::Invalid release tag: newlines are not allowed."
+              exit 1
+              ;;
+          esac
+
+          if ! [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '$TAG'. Expected semver format such as v1.0.0 or 1.0.0-beta.1."
+            exit 1
+          fi
+
+          BUILD_NAME="${TAG#v}"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            TAG_COMMIT="$(git rev-parse "${TAG}^{commit}")"
+            HEAD_COMMIT="$(git rev-parse HEAD)"
+            if [ "$TAG_COMMIT" != "$HEAD_COMMIT" ]; then
+              echo "::error::Tag '$TAG' points to $TAG_COMMIT, not HEAD ($HEAD_COMMIT). Dispatch from tag '$TAG' or pick a new tag."
+              exit 1
+            fi
+            CLIFF_ARGS="--verbose --current"
+          else
+            CLIFF_ARGS="--verbose --unreleased --tag $TAG"
+          fi
+
+          {
+            echo "tag=$TAG"
+            echo "build_name=$BUILD_NAME"
+            echo "cliff_args=$CLIFF_ARGS"
+          } >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Build Linux x64 Bundle
+    needs: [resolve-tag]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg mypy gcc make git
+
+      - name: Run verification suite
+        run: ./verify_all.sh
+
+      - name: Build portable m2ts_mvc_pipe and edge264-mvc
+        run: |
+          make clean
+          make CFLAGS="-std=c11 -O2 -march=x86-64 -mtune=generic -Wall -Wextra -Werror -Wpedantic"
+          make decoder
+          make -C third_party/edge264-mvc clean || true
+          make -C third_party/edge264-mvc CFLAGS="-march=x86-64" VARIANTS=x86-64-v2,x86-64-v3,x86-64-v4
+
+      - name: Package self-contained Linux x64 tarball
+        run: |
+          STAGE="$RUNNER_TEMP/pkg/bd3d2mkv"
+          mkdir -p "$STAGE/bin" "$STAGE/src/bd3d2mkv" "$STAGE/third_party/edge264-mvc"
+          cp bd3d2mkv LICENSE README.md "$STAGE/"
+          cp bin/m2ts_mvc_pipe "$STAGE/bin/"
+          cp src/bd3d2mkv/*.py "$STAGE/src/bd3d2mkv/"
+          cp third_party/edge264-mvc/edge264mvc_test third_party/edge264-mvc/libedge264mvc.so.2 "$STAGE/third_party/edge264-mvc/"
+          if [ -f third_party/edge264-mvc/LICENSE_BSD.txt ]; then
+            cp third_party/edge264-mvc/LICENSE_BSD.txt "$STAGE/third_party/edge264-mvc/LICENSE_BSD.txt"
+          fi
+          tar -C "$RUNNER_TEMP/pkg" -czf bd3d2mkv-linux-x64.tar.gz bd3d2mkv
+
+      - name: Smoke-test unpacked tarball
+        run: |
+          SMOKE="$RUNNER_TEMP/smoke"
+          mkdir -p "$SMOKE"
+          tar -C "$SMOKE" -xzf bd3d2mkv-linux-x64.tar.gz
+          "$SMOKE/bd3d2mkv/bd3d2mkv" --version
+          "$SMOKE/bd3d2mkv/third_party/edge264-mvc/edge264mvc_test" --help >/dev/null
+          "$SMOKE/bd3d2mkv/bin/m2ts_mvc_pipe" only_one.m2ts >/dev/null 2>&1 && exit 1 || test $? -eq 2
+
+      - name: Upload Linux x64 bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bd3d2mkv-linux-x64
+          if-no-files-found: error
+          path: bd3d2mkv-linux-x64.tar.gz
+
+  release:
+    name: Create GitHub Release
+    needs: [resolve-tag, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download Linux x64 bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: bd3d2mkv-linux-x64
+          path: release-assets
+
+      - name: Generate Release Notes
+        id: git-cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: .github/workflows/cliff.toml
+          args: ${{ needs.resolve-tag.outputs.cliff_args }}
+        env:
+          OUTPUT: release_notes.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          body_path: release_notes.md
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/bd3d2mkv-linux-x64.tar.gz
